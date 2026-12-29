@@ -5,10 +5,14 @@ publishes apps running on home machines with no inbound ports open at home,
 post-quantum key exchange on every hop it controls, and certificates that
 issue and renew themselves.
 
-Status: phase 0 done; phase 1 built and in production use (the Cloudflare
-client, ACME issuance and renewal, the cloudflared supervisor, connectors,
-`ttp service`, and a read-only web dashboard). Write actions in the web UI
-are next (phase 2).
+Status:
+- Phases 0 and 1 are in production use: the Cloudflare client, ACME
+  issuance and renewal, the cloudflared supervisor, connectors and
+  `ttp service`.
+- Most of phase 2 is built and in use: the write-capable web UI, with
+  passkeys, Access token checks, live jobs and hot reload.
+- Still to come in phase 2: the Mythic Beasts DNS provider and LAN split
+  DNS.
 
 ## Goals
 
@@ -36,7 +40,7 @@ are next (phase 2).
 One always-on machine is the **hub**. It runs:
 
 - **ttp**: one Rust binary containing the TLS proxy, certificate store, ACME
-  client, provider API clients, CLI and web dashboard.
+  client, provider API clients, CLI and web UI.
 - **cloudflared**: started and supervised by ttp.
 
 On macOS, ttp runs as a LaunchAgent in the logged-in session; on Linux, as a
@@ -134,18 +138,72 @@ Implemented now:
 - **Upstream TLS always verified.** There is deliberately no "skip verification" option. Use `upstream_tls.ca` for self-signed backends.
 - **TLS 1.3 only by default. 0-RTT off** (early data can be replayed).
 - CONNECT rejected. Hop-by-hop headers stripped both ways. Timeouts on the TLS handshake (10 s), request headers (30 s) and upstream connect (10 s).
-- **Plain-HTTP visitors redirected.** When a site has `force_https` and a trusted peer (cloudflared) reports `CF-Visitor: {"scheme":"http"}`, ttp answers 308 to `https://`. Cloudflare's "Always Use HTTPS" zone setting isn't needed, so the API token needs no zone settings permission.
+- **Plain-HTTP visitors redirected.** When a site has `force_https` and a trusted peer (cloudflared) reports `CF-Visitor: {"scheme":"http"}`, ttp answers 308 to `https://`. Cloudflare's "Always Use HTTPS" zone setting isn't needed, so the API token needs no zone settings permission. This and HSTS apply to hub sites only: a connector's cloudflared goes straight to its upstream, so for connector sites they're zone settings in Cloudflare (`ttp check` and the web UI warn when a connector site sets them).
 - **One bad certificate doesn't stop every site.** A site whose certificate is missing or can't be loaded is logged and skipped.
 - **Only the hub's own sites are routed and certified by the hub.** Sites on another connector get no hub route and no ACME certificate.
 - **API token in the OS keychain** (macOS Keychain, Secret Service on Linux), set with `ttp secret set`, never printed. ACME account keys are 0600 files under the data dir, one account per ACME directory.
 - The config file is written atomically with mode 0600. It holds no secrets.
-- **Read-only web dashboard** on loopback (`127.0.0.1:7080`). The config refuses a non-loopback `ui.listen` unless `ui.allow_non_loopback` is set. Requests whose Host header isn't localhost or an IP literal are refused (DNS rebinding); strict CSP and other security headers; GET/HEAD only; no external resources; no secrets shown.
+- **Web UI** (see the next section).
 
 Planned:
 
-- Web UI write actions behind passkey login, CSRF protection and an audit log (see phase 2).
-- Validating Cloudflare Access JWTs (`Cf-Access-Jwt-Assertion`) at ttp, as defence in depth, and required when the UI is published on a hostname.
 - CAA records restricting issuance to Let's Encrypt (plus Cloudflare's CAs on proxied zones). DNSSEC on all zones.
+
+### Web UI
+
+The web UI can change DNS, Access, certificates and the config, so it gets
+the strictest rules in ttp.
+
+- **Where it listens.** On loopback (`127.0.0.1:7080`). The config refuses
+  a non-loopback `ui.listen` unless `ui.allow_non_loopback` is set. To
+  reach it remotely, publish it with `ui.public_host` through the hub's own
+  tunnel.
+- **Published only behind Cloudflare Access.** The config refuses
+  `public_host` without `ui.access` (team domain and AUD tag). It also
+  needs an enabled hub site for that host with `access = true` and upstream
+  `ui.listen`.
+  - ttp checks the `Cf-Access-Jwt-Assertion` token on every request for
+    that host: RS256 against the team's published keys, issuer, audience,
+    expiry and not-before.
+  - The keys are cached for an hour. An unknown key id triggers a refetch,
+    at most once a minute.
+  - Access is the first gate, and the passkey session is the second.
+- **Host allow-list against DNS rebinding.** It answers only to
+  `localhost:<port>` and `127.0.0.1:<port>` on its own port (or on
+  `ui.loopback_ports`), and to exactly `ui.public_host`.
+- **Passkeys only** (WebAuthn, user verification required, via
+  webauthn-rs). There are no passwords.
+  - The first passkey, and every later one, is enrolled with a one-time
+    code from `ttp ui enroll`. Only the code's SHA-256 is stored. It is
+    valid for 10 minutes and one passkey, and five wrong tries void it.
+  - Passkeys are bound to the address they were made on.
+  - Sign-in and enrolment starts are rate-limited.
+- **Sessions.** Cookies are `HttpOnly` and `SameSite=Strict`:
+  `__Host-ttp` (`Secure`) on the public host, and `ttp_session_<port>` on
+  loopback. They expire after 30 minutes idle (15 on loopback) or 12 hours.
+- **Step-up.** Every state change needs a passkey confirmation from the
+  last 5 minutes. That covers config saves, certificates, apply, move,
+  remove, rollback and connector bundles.
+  - Changes run one at a time, and a double submit shows the job already
+    running. At most 8 jobs run at once.
+- **Request checks.** Every POST needs the session's CSRF token and an
+  `Origin` equal to the UI's own origin. Sign-in posts must be JSON.
+  Cross-site subresource requests are refused (Fetch Metadata).
+- **Self-protection.** The UI never edits `[ui]` or the site that
+  publishes it. A user can't lock themselves out from the browser, or
+  loosen the UI's own protection there.
+- **Responses.** A strict Content-Security-Policy, nothing loaded from
+  elsewhere, and no secret ever rendered. A connector bundle, which holds a
+  tunnel token, is a one-time `no-store` download.
+- **Audit log.** Sign-ins, enrolments, every change and every refusal go to
+  `<data dir>/ttp/audit.jsonl`. It is 0600, rotated at 5 MB, and keeps
+  three old files. The Activity page shows it.
+- **Config writes.** A change is applied to a copy of the running config
+  and validated, then its routes and certificates are built. Only then is
+  it saved, atomically with mode 0600, and swapped in.
+  - The previous file is kept in `config-history/` (the last 50).
+  - `[server]` and `[ui]` changes take effect at the next restart.
+  - SIGHUP reloads the file from disk.
 
 ### Least-privilege API credentials
 
@@ -216,7 +274,7 @@ For many sites: set the ingress for all of them first (tunnel-wide change only),
 |---|---|
 | WebSockets support | `websockets = true` |
 | Force SSL | `force_https`: ttp redirects plain-HTTP visitors itself (from `CF-Visitor`) |
-| HSTS, HSTS subdomains | `hsts`, `hsts_subdomains` (2-year max-age, as NPM uses) |
+| HSTS, HSTS subdomains | `hsts`, `hsts_subdomains` (2-year max-age, as NPM uses; hub sites only) |
 | `proxy_buffering off` | Always the behaviour: ttp streams |
 | `proxy_ssl_*` in custom config | `[site.upstream_tls]` (CA, client certificate and key, server name, SNI, minimum TLS) |
 | Block common exploits | Cloudflare WAF managed rules |
@@ -229,15 +287,37 @@ with every site as `lan`; change each site's exposure as you move it.
 ## Phases
 
 - **0 (done)**: config schema, post-quantum TLS proxy core (routing, streaming, WebSockets, upstream mutual TLS), NPM importer, `pq-check`.
-- **1 (done, in production)**: Cloudflare API client (tunnels, tunnel ingress config, DNS records, Access apps and policies), read-only planner, apply with rollback files. ACME DNS-01 through Cloudflare DNS, with ARI. The cloudflared supervisor and connector bundles (Docker or systemd). `ttp service install|uninstall|status`. Read-only web dashboard (`ttp ui`, also started by `serve`).
-- **2 (next)**: web UI write actions:
-  - passkey (WebAuthn) login, with the first passkey enrolled from a one-time code printed by the CLI; session cookies `SameSite=Strict`; CSRF tokens on every form; an audit log of every change;
-  - when published on its own hostname through the tunnel: Cloudflare Access in front, and ttp validating the Access JWT as well as the passkey session;
-  - add, edit, move and remove site flows that mirror the CLI: form → validate → test the upstream → issue the certificate → show the plan → confirm → apply (rollback file first) → verify with a tagged request; a Roll back button per rollback file;
-  - live progress for long jobs (certificate issuance) over server-sent events;
-  - config save from the UI (atomic, with versioned backups) and hot reload of routes and certificates without a restart;
-  - connector setup from the UI (the bundle's token shown once).
-  Also in phase 2: the planner deletes CNAMEs of removed hosts (with rollback files), a tunnel-only apply flag (today: `--host none.invalid`), the Mythic Beasts DNS provider, and LAN split-DNS management.
+- **1 (done, in production)**:
+  - The Cloudflare API client: tunnels, tunnel ingress config, DNS records,
+    Access apps and policies.
+  - A read-only planner, and apply with rollback files.
+  - ACME DNS-01 through Cloudflare DNS, with ARI.
+  - The cloudflared supervisor and connector bundles (Docker or systemd).
+  - `ttp service install|uninstall|status`.
+  - A read-only web dashboard.
+- **2 (mostly done)**: the web UI's write actions.
+  - Done:
+    - Passkey (WebAuthn) sign-in, with passkeys enrolled from one-time
+      codes printed by the CLI.
+    - `SameSite=Strict` session cookies, CSRF tokens and exact-Origin
+      checks, a 5-minute passkey step-up for every change, and an audit
+      log.
+    - Publishing on its own hostname through the hub tunnel, with
+      Cloudflare Access in front. ttp checks the Access JWT as well as the
+      passkey session.
+    - Site flows that mirror the CLI: add, edit, enable or disable,
+      remove, and move. Move goes: certificate, plan, confirm, apply
+      (rollback file first), then verify with a tagged request. Each
+      rollback file gets a Roll back button.
+    - Live job logs over server-sent events.
+    - Config saves from the UI: validated, atomic, versioned, and
+      hot-reloaded without a restart. SIGHUP reloads the file.
+    - Connector setup from the UI, with the bundle as a one-time download.
+    - The planner deletes the tunnel CNAMEs of removed hosts, with
+      rollback files.
+    - `cloudflare apply --tunnel-only`.
+  - Still to do: the Mythic Beasts DNS provider, and LAN split-DNS
+    management.
 - **3**: VPS relay in the same binary (`ttp relay`): QUIC with X25519MLKEM768 via quinn and rustls, SNI passthrough, PROXY protocol v2 for client addresses. Media apps that should be public.
 - **4**: ttp agent mode on connectors, hub failover, DNS-PERSIST-01.
 
@@ -257,16 +337,25 @@ with every site as `lan`; change each site's exposure as you move it.
 | `src/cloudflare/apply.rs` | Applies changes in a safe order, writes rollback files before any DNS replacement, and rolls back |
 | `src/tunnel.rs` | Finds and supervises cloudflared, tunnel token files, connector bundles (docker compose, systemd) |
 | `src/service.rs` | LaunchAgent and systemd unit generation, install, uninstall and status |
-| `src/web/` | The read-only dashboard (axum + maud): sites, Cloudflare, rollback files, post-quantum |
-| `src/ops.rs` | High-level operations shared by the CLI and the web UI: serve, issue, plan, host filter, tunnel tokens |
+| `src/hub.rs` | The running hub: current config (validate, save with history, hot reload, SIGHUP), cloudflared status, jobs, the access-log tap |
+| `src/jobs.rs` | Background jobs with a live, replayable log for the UI |
+| `src/verify.rs` | Tagged-request checks that a hostname reaches the right machine through its tunnel, post-quantum |
+| `src/ops.rs` | Operations shared by the CLI and the web UI: serve, issue, plan, apply, rollback, move, remove, host filters, tunnel tokens, connector bundles |
+| `src/web/mod.rs` | The web UI (axum + maud): router, host/Origin/CSRF/Fetch-Metadata middleware, security headers |
+| `src/web/access.rs` | Cloudflare Access JWT verification with cached, refreshed team keys |
+| `src/web/auth.rs`, `login.rs` | Passkeys (webauthn-rs), enrolment codes, sessions, step-up; the sign-in and enrolment endpoints |
+| `src/web/handlers.rs`, `forms.rs`, `pages.rs`, `view.rs` | Pages and forms: sites, Cloudflare plan, rollback, connectors, jobs, activity |
+| `src/web/backend.rs`, `hub_backend.rs` | What the UI may ask of the hub (config edits, jobs), and its implementation over `Hub` |
+| `src/web/audit.rs`, `limit.rs`, `store.rs`, `tar.rs` | Audit log, rate limits, owner-only state files, the bundle `.tar` |
 | `src/main.rs` | CLI |
 
 CLI (global `--config <file>`, default `<platform config dir>/ttp/ttp.toml`):
 
 | Command | Purpose |
 |---|---|
-| `ttp serve` | Run the hub: proxy, cloudflared for the hub tunnel, certificate renewal, dashboard |
-| `ttp ui [--listen ADDR]` | Run only the read-only dashboard |
+| `ttp serve` | Run the hub: proxy, cloudflared for the hub tunnel, certificate renewal, web UI |
+| `ttp ui [--listen ADDR]` | Run only the web UI, read-only |
+| `ttp ui enroll [--name LABEL]` | Print a one-time code for enrolling a passkey |
 | `ttp service install\|uninstall\|status` | Run `ttp serve` as a LaunchAgent (macOS) or systemd user unit (Linux) |
 | `ttp check` | Validate the config, load certificates and build upstream TLS without serving |
 | `ttp sites` | List sites |
@@ -276,7 +365,7 @@ CLI (global `--config <file>`, default `<platform config dir>/ttp/ttp.toml`):
 | `ttp cert issue <site> [--staging]` | Issue a site's certificate now via DNS-01 |
 | `ttp cloudflare status` | Account, zones, tunnels and ttp's Access apps (read-only) |
 | `ttp cloudflare plan [--connector NAME]` | Show what `apply` would change (read-only) |
-| `ttp cloudflare apply [--connector NAME] [--host H]... [--yes]` | Make the changes; `--host` limits DNS/Access changes to those names |
+| `ttp cloudflare apply [--connector NAME] [--host H]... [--tunnel-only] [--yes]` | Make the changes; `--host` limits DNS/Access changes to those names, `--tunnel-only` skips them |
 | `ttp cloudflare rollback <file> [--yes]` | Restore DNS records from a rollback file |
 | `ttp cloudflare tunnel-token [--connector NAME] [--out FILE]` | Save a tunnel's run token to a 0600 file |
 | `ttp connector bundle <name> --out DIR` | Write a connector bundle for another machine |
@@ -290,4 +379,5 @@ CLI (global `--config <file>`, default `<platform config dir>/ttp/ttp.toml`):
 3. **VPS provider for phase 3.**
 4. **LAN split DNS:** which resolver ttp should manage (router, Pi-hole, others), and how to keep IPv6 answers local.
 5. **Hub reboots on macOS:** a LaunchAgent needs a login. Recommend auto-login, or support a LaunchDaemon with a secret store that doesn't need the login Keychain?
-6. **Pinning upstream client certificates:** when a backend trusts ttp by its client certificate, match by subject (survives re-issue) or by fingerprint?
+6. **More than one UI user:** roles (view-only, sites-only), or keep one user with several passkeys?
+7. **Pinning upstream client certificates:** when a backend trusts ttp by its client certificate, match by subject (survives re-issue) or by fingerprint?

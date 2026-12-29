@@ -13,10 +13,12 @@ categories = ["command-line-utilities", "network-programming"]
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
 async-trait = "0.1.95"
+aws-lc-rs = "1.20"
 axum = "0.8.9"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
+form_urlencoded = "1.2"
 futures-util = { version = "0.3.34", default-features = false }
 http = "1.6.0"
 http-body-util = "0.1.5"
@@ -25,6 +27,7 @@ hyper-rustls = { version = "0.27.11", default-features = false, features = ["htt
 hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 instant-acme = { version = "0.8.6", features = ["time", "x509-parser"] }
 ipnet = { version = "2.12.3", features = ["serde"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 maud = "0.28.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
@@ -40,6 +43,7 @@ tokio-rustls = "0.26.6"
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+webauthn-rs = "0.6.3"
 webpki-roots = "1.0.12"
 x509-parser = { version = "0.18", default-features = false }
 

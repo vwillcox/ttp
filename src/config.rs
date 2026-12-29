@@ -74,24 +74,54 @@ impl Acme {
     }
 }
 
-/// The read-only web dashboard.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The web UI. Sign-in is by passkey; it listens on loopback and can also be
+/// published on its own hostname behind Cloudflare Access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ui {
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Where the dashboard listens. Loopback only, unless
+    /// Where the web UI listens. Loopback only, unless
     /// `allow_non_loopback` is set.
     #[serde(default = "default_ui_listen")]
     pub listen: SocketAddr,
     #[serde(default)]
     pub allow_non_loopback: bool,
+    /// A public hostname for the UI, e.g. "ttp.example.com", served through
+    /// the hub's tunnel by a site with `access = true`. Requests for it must
+    /// carry a valid Cloudflare Access token; `access` must be set too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_host: Option<String>,
+    /// The Cloudflare Access application protecting `public_host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<UiAccess>,
+    /// Extra local ports the UI may be opened on (`http://localhost:<port>`),
+    /// for SSH forwards that don't reuse `listen`'s port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loopback_ports: Vec<u16>,
 }
 
 impl Default for Ui {
     fn default() -> Self {
-        Ui { enabled: true, listen: default_ui_listen(), allow_non_loopback: false }
+        Ui {
+            enabled: true,
+            listen: default_ui_listen(),
+            allow_non_loopback: false,
+            public_host: None,
+            access: None,
+            loopback_ports: Vec::new(),
+        }
     }
+}
+
+/// How the UI checks the Cloudflare Access token on `public_host` requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiAccess {
+    /// Your Zero Trust team domain, e.g. "example.cloudflareaccess.com".
+    pub team_domain: String,
+    /// The Access application's AUD tag (Access → Applications → the app → Overview).
+    pub aud: String,
 }
 
 fn default_ui_listen() -> SocketAddr {
@@ -239,10 +269,11 @@ pub struct Site {
     pub enabled: bool,
     #[serde(default)]
     pub websockets: bool,
-    /// Redirect plain HTTP to HTTPS (enforced at Cloudflare's edge and on
-    /// any plain-HTTP LAN listener).
+    /// Redirect plain HTTP to HTTPS. Applied by the hub's proxy (from
+    /// cloudflared's `CF-Visitor`), so it has no effect on connector sites.
     #[serde(default = "yes")]
     pub force_https: bool,
+    /// Send `Strict-Transport-Security`. Hub sites only, like `force_https`.
     #[serde(default)]
     pub hsts: bool,
     #[serde(default)]
@@ -261,6 +292,28 @@ pub struct Site {
 
 fn default_connector() -> String {
     "hub".into()
+}
+
+impl Site {
+    /// Served through the hub's own proxy (as opposed to a connector's
+    /// cloudflared going straight to the upstream).
+    pub fn on_hub(&self) -> bool {
+        self.connector == HUB
+    }
+
+    /// The options only the hub's proxy applies (`force_https`, `hsts`,
+    /// `hsts_subdomains`) that are set on this site, by config key.
+    pub fn proxy_only_options(&self) -> Vec<&'static str> {
+        [("force_https", self.force_https), ("hsts", self.hsts), ("hsts_subdomains", self.hsts_subdomains)]
+            .into_iter()
+            .filter_map(|(k, on)| on.then_some(k))
+            .collect()
+    }
+
+    /// Proxy-only options set on a connector site, where they do nothing.
+    pub fn inert_options(&self) -> Vec<&'static str> {
+        if self.on_hub() { Vec::new() } else { self.proxy_only_options() }
+    }
 }
 
 fn yes() -> bool {
@@ -336,12 +389,20 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)?;
+        // Created 0600 from the start (a stale temp file is replaced, not
+        // reused, so it can't keep wider permissions).
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -376,10 +437,11 @@ impl Config {
         }
         if !self.ui.listen.ip().is_loopback() && !self.ui.allow_non_loopback {
             bail!(
-                "ui.listen {} is not a loopback address; the dashboard has no login, so set ui.allow_non_loopback = true only if you really mean it",
+                "ui.listen {} is not a loopback address; publish the UI with ui.public_host behind Cloudflare Access instead, or set ui.allow_non_loopback = true only if you really mean it",
                 self.ui.listen
             );
         }
+        self.validate_ui_public()?;
         if !valid_label(&self.cloudflare.tunnel_prefix) {
             bail!("cloudflare.tunnel_prefix must be lowercase letters, digits and dashes");
         }
@@ -426,6 +488,78 @@ impl Config {
             if site.hsts_subdomains && !site.hsts {
                 bail!("{}: hsts_subdomains needs hsts", ctx());
             }
+        }
+        Ok(())
+    }
+}
+
+impl Config {
+    /// Settings that load fine but have no effect, one line per site. They
+    /// are warnings, not errors, so existing configs keep working.
+    pub fn warnings(&self) -> Vec<String> {
+        self.sites
+            .iter()
+            .filter_map(|site| {
+                let keys = site.inert_options();
+                (!keys.is_empty()).then(|| {
+                    format!(
+                        "site {:?} (connector {:?}): {} {} no effect: only the hub's proxy applies {}. \
+                         Use Cloudflare's Always Use HTTPS and HSTS settings for the zone, or set {} to false.",
+                        site.name,
+                        site.connector,
+                        keys.join(", "),
+                        if keys.len() == 1 { "has" } else { "have" },
+                        if keys.len() == 1 { "it" } else { "them" },
+                        if keys.len() == 1 { "it" } else { "them" },
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+impl Config {
+    /// The UI may only be public behind Cloudflare Access: at the edge (a site
+    /// with `access = true` serves the hostname) and in the UI itself (the
+    /// Access token is checked on every request).
+    /// The site that serves the web UI at `ui.public_host`, if any.
+    pub fn ui_site(&self) -> Option<&Site> {
+        let host = self.ui.public_host.as_deref()?;
+        self.sites.iter().find(|s| s.hosts.iter().any(|h| h == host))
+    }
+
+    fn validate_ui_public(&self) -> Result<()> {
+        if self.ui.loopback_ports.contains(&0) {
+            bail!("ui.loopback_ports can't contain 0");
+        }
+        if let Some(a) = &self.ui.access {
+            let team = a.team_domain.as_str();
+            if team.contains("://") || !valid_host_pattern(team) || team.starts_with("*.") {
+                bail!("ui.access.team_domain must be a hostname like \"example.cloudflareaccess.com\", not {team:?}");
+            }
+            if a.aud.len() < 16 || !a.aud.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                bail!("ui.access.aud must be the Access application's AUD tag (a long hex string)");
+            }
+        }
+        let Some(host) = &self.ui.public_host else {
+            return Ok(());
+        };
+        if host.starts_with("*.") || !valid_host_pattern(host) || *host != normalize_host(host) {
+            bail!("ui.public_host {host:?} must be a lowercase hostname such as \"ttp.example.com\"");
+        }
+        if self.ui.access.is_none() {
+            bail!(
+                "ui.public_host is set but ui.access isn't: the UI is never published without Cloudflare Access (set ui.access.team_domain and ui.access.aud)"
+            );
+        }
+        let upstream = format!("http://{}", self.ui.listen);
+        let ok = self.ui_site().is_some_and(|s| {
+            s.enabled && s.access && s.connector == HUB && s.upstream.trim_end_matches('/') == upstream
+        });
+        if !ok {
+            bail!(
+                "ui.public_host {host:?} must be served by an enabled site on the hub with access = true and upstream {upstream:?}"
+            );
         }
         Ok(())
     }
@@ -483,6 +617,30 @@ mod tests {
     }
 
     #[test]
+    fn proxy_only_options_on_a_connector_site_are_warnings_not_errors() {
+        let mut hub = site("app", "app.example.com", "http://127.0.0.1:3000");
+        hub.hsts = true;
+        let mut pi = site("blog", "blog.example.com", "http://127.0.0.1:2368");
+        pi.connector = "pi".into();
+        pi.hsts = true;
+        pi.hsts_subdomains = true;
+        let mut quiet = site("wiki", "wiki.example.com", "http://127.0.0.1:3001");
+        quiet.connector = "pi".into();
+        quiet.force_https = false;
+        let mut cfg = Config { sites: vec![hub, pi, quiet], ..Default::default() };
+        cfg.connectors.push(Connector { name: "pi".into(), description: None });
+        cfg.validate().expect("still a valid config");
+        let w = cfg.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("\"blog\"") && w[0].contains("force_https, hsts, hsts_subdomains have no effect"),
+            "{}",
+            w[0]
+        );
+        assert!(cfg.sites[0].inert_options().is_empty(), "hub sites apply them");
+    }
+
+    #[test]
     fn defaults_are_safe() {
         let s = site("a", "a.example.com", "http://10.0.0.1:80");
         assert_eq!(s.exposure, Exposure::Lan);
@@ -536,6 +694,51 @@ mod tests {
         assert!(cfg.validate().unwrap_err().to_string().contains("loopback"));
         cfg.ui.allow_non_loopback = true;
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn a_public_ui_needs_cloudflare_access() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [cloudflare]
+            access_emails = ["you@example.com"]
+            [ui]
+            public_host = "ttp.example.com"
+            [[site]]
+            name = "ttp-ui"
+            hosts = ["ttp.example.com"]
+            upstream = "http://127.0.0.1:7080"
+            exposure = "cloudflare"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("never published without Cloudflare Access"));
+        cfg.ui.access =
+            Some(UiAccess { team_domain: "example.cloudflareaccess.com".into(), aud: "0123456789abcdef0123".into() });
+        assert!(cfg.validate().unwrap_err().to_string().contains("access = true"), "the edge must require Access too");
+        cfg.sites[0].access = true;
+        cfg.validate().unwrap();
+        assert_eq!(cfg.ui_site().map(|s| s.name.as_str()), Some("ttp-ui"));
+        // The UI's site must point at the UI itself, on the hub.
+        cfg.sites[0].upstream = "http://127.0.0.1:7081".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("http://127.0.0.1:7080"));
+        cfg.sites[0].upstream = "http://127.0.0.1:7080".into();
+        cfg.connectors = vec![Connector { name: "pi".into(), description: None }];
+        cfg.sites[0].connector = "pi".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("on the hub"));
+        cfg.sites[0].connector = HUB.into();
+        cfg.ui.loopback_ports = vec![0];
+        assert!(cfg.validate().unwrap_err().to_string().contains("loopback_ports"));
+        cfg.ui.loopback_ports = vec![17080];
+        cfg.validate().unwrap();
+        cfg.ui.public_host = Some("TTP.example.com".into());
+        assert!(cfg.validate().is_err(), "hostnames are lowercase");
+        cfg.ui.public_host = Some("ttp.example.com".into());
+        cfg.ui.access.as_mut().unwrap().team_domain = "https://example.cloudflareaccess.com".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("team_domain"));
+        cfg.ui.access.as_mut().unwrap().team_domain = "example.cloudflareaccess.com".into();
+        cfg.ui.access.as_mut().unwrap().aud = "short".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("aud"));
     }
 
     #[test]

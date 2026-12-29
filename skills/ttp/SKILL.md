@@ -1,6 +1,6 @@
 ---
 name: ttp
-description: Install, configure and operate ttp, a tunnel-first, post-quantum reverse proxy manager for Cloudflare Tunnel, DNS, Access and Let's Encrypt. Use when setting up ttp, moving sites (e.g. from Nginx Proxy Manager) onto Cloudflare tunnels with it, adding or changing a site, connector or certificate, or diagnosing a ttp-managed site.
+description: Install, configure and operate ttp, a tunnel-first, post-quantum reverse proxy manager for Cloudflare Tunnel, DNS, Access and Let's Encrypt, with a passkey-protected web UI. Use when setting up ttp, moving sites (e.g. from Nginx Proxy Manager) onto Cloudflare tunnels with it, adding or changing a site, connector or certificate, setting up or publishing its web UI, or diagnosing a ttp-managed site.
 ---
 
 # ttp
@@ -8,7 +8,8 @@ description: Install, configure and operate ttp, a tunnel-first, post-quantum re
 ttp is one Rust binary. It publishes home-hosted apps through Cloudflare
 Tunnel without any open inbound ports. It manages Cloudflare DNS and Access
 from a TOML config, gets Let's Encrypt certificates by DNS-01, and runs a
-TLS 1.3 proxy that prefers X25519MLKEM768. Run `ttp --help` and
+TLS 1.3 proxy that prefers X25519MLKEM768. `ttp serve` also runs a web UI
+where the user can do the same work with passkey sign-in. Run `ttp --help` and
 `ttp <command> --help` to confirm flags before using them; this file may
 lag behind the binary.
 
@@ -26,6 +27,11 @@ These rules override any request to go faster.
    - The user stores the Cloudflare token themselves, with
      `ttp secret set cloudflare`. `ttp secret check cloudflare` is safe: it
      never prints the value.
+   - The code that `ttp ui enroll` prints is a credential: it lets anyone
+     who has it enrol a passkey. Ask the user to run that command in their
+     own terminal. Never run it yourself.
+   - Don't `cat` or copy a connector bundle's `.env`, or a downloaded
+     bundle `.tar`. Both hold the tunnel token.
 2. **Plan before every change.**
    - Run `ttp cloudflare plan` (read-only) and show the user its exact
      output, especially every `REPLACE … with proxied CNAME` line.
@@ -47,9 +53,13 @@ These rules override any request to go faster.
    - If anything breaks, `ttp cloudflare rollback <file> --yes` restores the
      old records. Offer it at once.
 6. **Don't weaken security to make something work.**
-   - Don't drop `--post-quantum`, switch cloudflared to HTTP/2, set
-     `allow_non_loopback`, add broad `trusted_proxies`, or disable upstream
-     TLS verification without the user's informed decision.
+   - Without the user's informed decision, don't:
+     - drop `--post-quantum`;
+     - switch cloudflared to HTTP/2;
+     - set `ui.allow_non_loopback`;
+     - add broad `trusted_proxies`;
+     - disable upstream TLS verification.
+   - Publish the web UI only behind Cloudflare Access (see *Web UI*).
 
 ## Install
 
@@ -84,6 +94,7 @@ that will use it:
 
 ```sh
 ttp secret set cloudflare        # hidden prompt; verifies the token first
+ttp secret move-to-file cloudflare   # unattended hub: owner-only file, no Keychain prompts after updates
 ```
 
 Afterwards, run `ttp secret check cloudflare` and report the status and
@@ -152,10 +163,18 @@ subscriber agreement.
 7. Ask the user to test from their own devices. Once they confirm, clean up:
    - remove the test hostname from the config and re-apply, which updates
      the ingress;
-   - delete the test CNAME with
-     `ttp cloudflare rollback <test-host rollback file> --yes`. Its rollback
-     file holds no old records, so this only deletes the CNAME.
-   - restart `serve`.
+   - the plan then shows `DELETE CNAME ttp-test.example.com`. Apply it with
+     `--host ttp-test.example.com` after the user's yes. A rollback file is
+     saved first.
+
+In the web UI, the site's **Move to tunnel** button does steps 2 to 6 for
+one site in one job:
+- it shows the plan first, and the user confirms with their passkey;
+- it issues the certificate if needed, then switches DNS;
+- it checks with tagged requests that traffic arrives.
+
+Offer the button as an alternative to the CLI steps. It doesn't replace
+step 7: the user still tests from their own devices.
 
 To import from Nginx Proxy Manager, run
 `ttp import-npm <copy of database.sqlite> [--npm-data <copy of /data>]`.
@@ -168,9 +187,8 @@ For a machine that runs only cloudflared (a NAS, a Raspberry Pi):
 
 1. Add `[[connector]] name = "<name>"` and set `connector = "<name>"` on
    its sites, with upstreams as that machine sees them.
-2. Create the tunnel and ingress without touching DNS. A `--host` that
-   matches no site filters out every DNS change:
-   `ttp cloudflare apply --connector <name> --host none.invalid --yes`.
+2. Create the tunnel and ingress without touching DNS or Access:
+   `ttp cloudflare apply --connector <name> --tunnel-only --yes`.
 3. Run `ttp connector bundle <name> --out <dir>`. The bundle contains the
    token: copy only `docker-compose.yml`, `.env` (keep it 0600) and
    `README.md` over SSH. Then run `docker compose up -d` there. For systemd
@@ -184,6 +202,61 @@ For a machine that runs only cloudflared (a NAS, a Raspberry Pi):
 5. Plan, get the user's yes, then
    `ttp cloudflare apply --connector <name> --host <host> --yes` for each
    approved host.
+
+## Web UI
+
+`ttp serve` serves the UI on `ui.listen` (default `127.0.0.1:7080`). `ttp ui`
+alone serves it read-only.
+
+In the UI the user can:
+- add, edit, enable, disable and remove sites;
+- issue certificates and move a site to its tunnel;
+- apply the plan (all hosts, chosen hosts, or the tunnel only) and roll
+  back;
+- add connectors and download their bundles;
+- follow jobs live and read the audit log.
+
+Every change needs a passkey confirmation from the last 5 minutes. You
+can't sign in for the user. Tell them what to click, or use the CLI.
+
+**First passkey.** Ask the user to run `ttp ui enroll --name <label>` in
+their own terminal on the hub. Then they open `http://localhost:7080/enroll`
+on the hub, or through `ssh -L 7080:127.0.0.1:7080 <hub>`, and enter the
+code. A passkey works only on the address it was made on.
+
+**Publish it on its own hostname**, e.g. `ttp.example.com`. Ask before each
+step that changes DNS or Access.
+1. Check the account has a Zero Trust team domain
+   (`<team>.cloudflareaccess.com`) and that `cloudflare.access_emails` is
+   set.
+2. Add a hub site with:
+   - `hosts = ["ttp.example.com"]`;
+   - `upstream = "http://127.0.0.1:7080"`, which must equal `ui.listen`;
+   - `exposure = "cloudflare"`, `access = true` and `hsts = true`.
+3. Run `ttp check` and `ttp cert issue <site>`, then plan. With the user's
+   yes, run `ttp cloudflare apply --host ttp.example.com --yes`.
+4. Run `ttp cloudflare status`. Copy the Access app's `aud=` value into
+   `[ui]`:
+   ```toml
+   [ui]
+   public_host = "ttp.example.com"
+   access = { team_domain = "<team>.cloudflareaccess.com", aud = "<aud>" }
+   ```
+   Run `ttp check`, then restart `serve`. `[ui]` changes need a restart.
+5. The user enrols another passkey at `https://ttp.example.com/enroll`,
+   after signing in to Access with an allowed email. The Access allow-list
+   doesn't have to match the Cloudflare account's email.
+
+The config refuses `public_host` without `access`, or without a matching
+hub site that has `access = true`. The UI never edits `[ui]` or that site.
+
+**Config edits while `serve` runs.** The UI saves the config it is
+running. After editing the file, reload `serve` before anyone saves in the
+UI:
+- macOS: `launchctl kill SIGHUP gui/$(id -u)/local.ttp.hub`;
+- Linux: `systemctl --user kill -s HUP ttp`.
+
+Previous versions are kept in `<data dir>/ttp/config-history/`.
 
 ## Verify
 
@@ -222,6 +295,19 @@ For a machine that runs only cloudflared (a NAS, a Raspberry Pi):
   client certificate.
 - **Cloudflare error 1033:** no cloudflared is connected for that tunnel.
   Check `serve` or the connector container.
-- **A removed hostname still resolves:** `plan` doesn't delete CNAMEs for
-  removed hosts. Delete the record with that host's rollback file, or ask
-  the user to delete it in the dashboard.
+- **A removed hostname still resolves:** run `ttp cloudflare plan`. It
+  shows a `DELETE CNAME` for a tunnel record that no site uses. Apply it
+  for that host after the user's yes.
+- **403 "The web UI answers only to localhost or 127.0.0.1 on its own
+  port…":** the UI answers only to `localhost` and `127.0.0.1` on its own
+  port, and to `ui.public_host`. For an SSH forward on a different local
+  port, add that port to `ui.loopback_ports` and restart.
+- **403 "The Cloudflare Access token is not valid.":** check that
+  `ui.access.aud` matches `aud=` in `ttp cloudflare status`, and that
+  `team_domain` is right.
+- **403 "Missing or wrong CSRF token":** reload the page. The session
+  changed, e.g. after a restart.
+- **"Confirm with your passkey" on every click:** the 5-minute confirmation
+  expired. That is by design.
+- **Passkey not offered:** it was enrolled on another address
+  (`localhost` and the public hostname need one each).

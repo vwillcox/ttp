@@ -149,17 +149,17 @@ pub enum PlanKind {
 pub struct PlanLine {
     pub kind: PlanKind,
     pub text: String,
+    /// The hostname a DNS or Access change is about (None: tunnel-wide).
+    pub host: Option<String>,
 }
 
 pub fn plan_line(c: &Change) -> PlanLine {
     let kind = match c {
         Change::CreateTunnel { .. } | Change::CreateAccessApp { .. } | Change::CreateCname { .. } => PlanKind::Add,
-        Change::SetIngress { .. } | Change::UpdateAccessApp { .. } | Change::ReplaceWithCname { .. } => {
-            PlanKind::Change
-        }
-        Change::RemoveAccessApp { .. } => PlanKind::Remove,
+        Change::RemoveAccessApp { .. } | Change::DeleteCname { .. } => PlanKind::Remove,
+        _ => PlanKind::Change,
     };
-    PlanLine { kind, text: c.to_string() }
+    PlanLine { kind, text: c.to_string(), host: crate::ops::change_host(c).map(str::to_owned) }
 }
 
 pub struct AccessAppView {
@@ -214,13 +214,38 @@ impl CfView {
     }
 }
 
+/// The hub tunnel for the dashboard header, from what this machine knows:
+/// (state, label, detail), state one of ok, warn, bad, none.
+pub fn local_tunnel_status(t: &crate::hub::TunnelStatus) -> (&'static str, String, String) {
+    let name = t.tunnel.clone();
+    if !t.needed && !t.running {
+        return ("none", "not used".into(), format!("{name}: no hub site is published through it"));
+    }
+    if !t.running {
+        let why = t.error.clone().unwrap_or_else(|| "cloudflared isn't running".into());
+        return ("bad", "not running".into(), format!("{name}: {why}"));
+    }
+    match (t.checked, t.ready_connections) {
+        (None, _) => ("warn", "starting".into(), format!("{name}: cloudflared is starting")),
+        (Some(_), 0) => {
+            ("warn", "no connections".into(), format!("{name}: no edge connections yet; cloudflared keeps retrying"))
+        }
+        (Some(_), n) => ("ok", "connected".into(), format!("{name}: {n} edge connections")),
+    }
+}
+
 /// Fetch everything the Cloudflare page shows. GET requests only.
 pub async fn fetch_cloudflare(cfg: &Config) -> CfView {
-    // The keychain call can block (a macOS prompt, a slow Secret Service).
-    let client = match tokio::task::spawn_blocking(Client::from_keychain).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return CfView::NoToken(format!("{e:#}")),
-        Err(e) => return CfView::Error(format!("reading the keychain: {e}")),
+    // The token is read once; a keychain prompt nobody has answered gives an
+    // error after a bounded wait instead of hanging the page.
+    let client = match crate::cloudflare::TokenLoader::keychain().client().await {
+        Ok(c) => c,
+        Err(e) => {
+            return match e.downcast_ref::<crate::cloudflare::TokenError>() {
+                Some(crate::cloudflare::TokenError::Failed(msg)) => CfView::NoToken(msg.clone()),
+                _ => CfView::Error(format!("{e:#}")),
+            };
+        }
     };
     match fetch_with(&client, cfg).await {
         Ok(d) => CfView::Ready(d),

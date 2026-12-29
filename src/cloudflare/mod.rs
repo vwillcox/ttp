@@ -8,6 +8,7 @@
 
 pub mod apply;
 pub mod plan;
+pub mod token;
 
 use std::fmt;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use crate::tls;
 
 pub use apply::{RollbackFile, apply, rollback};
 pub use plan::{Change, LiveState, plan};
+pub use token::{TokenError, TokenLoader};
 
 const API: &str = "https://api.cloudflare.com/client/v4";
 const PER_PAGE: u32 = 50;
@@ -307,6 +309,9 @@ pub struct AccessApp {
     pub domain: Option<String>,
     #[serde(default, rename = "type")]
     pub app_type: Option<String>,
+    /// The application's audience tag: the `aud` claim in its Access JWTs.
+    #[serde(default)]
+    pub aud: Option<String>,
     #[serde(default)]
     pub policies: Vec<AccessPolicy>,
 }
@@ -564,6 +569,14 @@ impl Client {
     /// Records whose name is exactly `name`.
     pub async fn dns_records(&self, zone_id: &str, name: &str) -> Result<Vec<DnsRecord>> {
         self.get_all(&format!("/zones/{zone_id}/dns_records?name={}", urlencode(name))).await
+    }
+
+    /// Every CNAME in a zone whose target is `target` (e.g. a tunnel's
+    /// `<id>.cfargotunnel.com`), whatever its name.
+    pub async fn cnames_to(&self, zone_id: &str, target: &str) -> Result<Vec<DnsRecord>> {
+        let records: Vec<DnsRecord> =
+            self.get_all(&format!("/zones/{zone_id}/dns_records?type=CNAME&content={}", urlencode(target))).await?;
+        Ok(records.into_iter().filter(|r| r.record_type == "CNAME" && r.content.eq_ignore_ascii_case(target)).collect())
     }
 
     pub async fn create_dns_record(&self, zone_id: &str, rec: &NewDnsRecord) -> Result<DnsRecord> {

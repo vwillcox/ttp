@@ -561,87 +561,178 @@ struct Failing {
     retry_at: SystemTime,
 }
 
-/// Keep every ACME certificate fresh, forever. Renewed certificates are
-/// swapped into `resolver` without dropping connections. Sites with
-/// `cert = Files` are left alone.
-pub async fn renewal_loop(cfg: Config, providers: Vec<Arc<dyn Dns01>>, resolver: Arc<tls::Resolver>) {
-    let mut issuer: Option<Issuer> = None;
+/// Sites with an order in progress, so the same certificate is never
+/// requested twice at once (a double click, or renewal racing a manual issue).
+static ISSUING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Held while a site's certificate is being issued; released on drop.
+#[derive(Debug)]
+pub struct IssuingGuard(String);
+
+impl IssuingGuard {
+    /// `None` if that site's certificate is already being issued.
+    pub fn try_acquire(site: &str) -> Option<IssuingGuard> {
+        ISSUING.lock().expect("issuing lock").insert(site.to_owned()).then(|| IssuingGuard(site.to_owned()))
+    }
+}
+
+impl Drop for IssuingGuard {
+    fn drop(&mut self) {
+        ISSUING.lock().expect("issuing lock").remove(&self.0);
+    }
+}
+
+/// Where the renewal loop gets its DNS providers, asked again each cycle so a
+/// Cloudflare token stored after start-up turns renewal on without a restart.
+/// Async, because reading the keychain can wait on a prompt.
+pub type ProviderSource = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Arc<dyn Dns01>>>> + Send>> + Send + Sync,
+>;
+
+/// How long to wait before asking for providers again when there are none.
+const NO_PROVIDER_RETRY: Duration = Duration::from_secs(3600);
+/// ... and when the keychain hasn't answered yet (a prompt on the hub).
+const KEYCHAIN_RETRY: Duration = Duration::from_secs(300);
+
+/// Keep every ACME certificate fresh, forever. The config is read again on
+/// every cycle, so edits apply; `wake` starts a cycle early (after an edit).
+/// Renewed certificates are swapped into `resolver` without dropping
+/// connections. Sites with `cert = Files` are left alone.
+pub async fn renewal_loop(
+    cfg: Arc<arc_swap::ArcSwap<Config>>,
+    providers: ProviderSource,
+    resolver: Arc<tls::Resolver>,
+    wake: Arc<tokio::sync::Notify>,
+) {
+    let mut issuer: Option<(String, Issuer)> = None;
     let mut chosen: HashMap<String, ChosenTime> = HashMap::new();
     let mut failing: HashMap<String, Failing> = HashMap::new();
+    let mut warned_no_provider = false;
     loop {
-        // Connect lazily: a CA outage at startup must not stop the proxy.
-        if issuer.is_none() {
-            match Issuer::new(&cfg.acme).await {
-                Ok(i) => issuer = Some(i),
-                Err(e) => {
-                    warn!(error = %format!("{e:#}"), "ACME account unavailable; retrying in 10 minutes");
-                    tokio::time::sleep(Duration::from_secs(600)).await;
-                    continue;
-                }
-            }
-        }
-        let iss = issuer.as_ref().expect("set above");
-
-        let now = SystemTime::now();
-        let mut wake = now + MAX_SLEEP;
-        let mut renewed = false;
-        for site in cfg
-            .sites
-            .iter()
-            .filter(|s| s.enabled && s.connector == crate::config::HUB && matches!(s.cert, CertSource::Acme))
-        {
-            if let Some(f) = failing.get(&site.name)
-                && f.retry_at > now
-            {
-                wake = wake.min(f.retry_at);
-                continue;
-            }
-            let d = due(iss, &cfg, site, &chosen).await;
-            if let Some(window) = d.window {
-                chosen.insert(site.name.clone(), ChosenTime { window, when: d.when });
-            }
-            if d.when > now {
-                wake = wake.min(d.when);
-                continue;
-            }
-            info!(site = %site.name, "renewing certificate");
-            match iss.issue(&site.hosts, &cfg.cert_dir(), &providers, d.replaces).await {
-                Ok(_) => {
-                    failing.remove(&site.name);
-                    chosen.remove(&site.name);
-                    renewed = true;
-                }
-                Err(e) => {
-                    let f = failing.entry(site.name.clone()).or_insert(Failing { failures: 0, retry_at: now });
-                    f.failures += 1;
-                    let wait = backoff(f.failures);
-                    f.retry_at = SystemTime::now() + wait;
-                    wake = wake.min(f.retry_at);
-                    warn!(
-                        site = %site.name,
-                        attempt = f.failures,
-                        retry_in_minutes = wait.as_secs() / 60,
-                        error = %format!("{e:#}"),
-                        "certificate renewal failed"
-                    );
-                }
-            }
-        }
-
-        if renewed {
-            match tls::CertStore::from_config(&cfg, &tls::provider(cfg.server.pq)) {
-                Ok((store, _missing)) => {
-                    resolver.replace(store);
-                    info!("reloaded certificates");
-                }
-                Err(e) => warn!(error = %format!("{e:#}"), "renewed, but reloading certificates failed"),
-            }
-        }
-
-        let sleep = wake.duration_since(SystemTime::now()).unwrap_or_default().clamp(MIN_SLEEP, MAX_SLEEP);
+        let cfg = cfg.load_full();
+        let sleep =
+            renewal_cycle(&cfg, &providers, &resolver, &mut issuer, &mut chosen, &mut failing, &mut warned_no_provider)
+                .await;
         debug!(minutes = sleep.as_secs() / 60, "next certificate check");
-        tokio::time::sleep(sleep).await;
+        tokio::select! {
+            _ = tokio::time::sleep(sleep) => {}
+            _ = wake.notified() => debug!("certificate check woken early"),
+        }
     }
+}
+
+/// One pass over the sites. Returns how long to sleep.
+async fn renewal_cycle(
+    cfg: &Config,
+    providers: &ProviderSource,
+    resolver: &tls::Resolver,
+    issuer: &mut Option<(String, Issuer)>,
+    chosen: &mut HashMap<String, ChosenTime>,
+    failing: &mut HashMap<String, Failing>,
+    warned_no_provider: &mut bool,
+) -> Duration {
+    let sites: Vec<&Site> = cfg
+        .sites
+        .iter()
+        .filter(|s| s.enabled && s.connector == crate::config::HUB && matches!(s.cert, CertSource::Acme))
+        .collect();
+    if sites.is_empty() {
+        return MAX_SLEEP;
+    }
+    let providers = match providers().await {
+        Ok(p) => {
+            if *warned_no_provider {
+                info!("certificate renewal is on again");
+            }
+            *warned_no_provider = false;
+            p
+        }
+        Err(e) => {
+            if !*warned_no_provider {
+                warn!(error = %format!("{e:#}"), "certificate renewal is off until a DNS provider token is available");
+            }
+            *warned_no_provider = true;
+            let waiting =
+                e.downcast_ref::<crate::cloudflare::TokenError>() == Some(&crate::cloudflare::TokenError::Waiting);
+            return if waiting { KEYCHAIN_RETRY } else { NO_PROVIDER_RETRY };
+        }
+    };
+    // Connect lazily, and again if the directory changed: a CA outage at
+    // startup must not stop the proxy.
+    let url = cfg.acme.directory_url().to_owned();
+    if issuer.as_ref().is_none_or(|(u, _)| *u != url) {
+        match Issuer::new(&cfg.acme).await {
+            Ok(i) => *issuer = Some((url, i)),
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "ACME account unavailable; retrying in 10 minutes");
+                return Duration::from_secs(600);
+            }
+        }
+    }
+    let iss = &issuer.as_ref().expect("set above").1;
+
+    // Forget sites that are gone.
+    chosen.retain(|name, _| sites.iter().any(|s| &s.name == name));
+    failing.retain(|name, _| sites.iter().any(|s| &s.name == name));
+
+    let now = SystemTime::now();
+    let mut wake = now + MAX_SLEEP;
+    let mut renewed = false;
+    for site in sites {
+        if let Some(f) = failing.get(&site.name)
+            && f.retry_at > now
+        {
+            wake = wake.min(f.retry_at);
+            continue;
+        }
+        let d = due(iss, cfg, site, chosen).await;
+        if let Some(window) = d.window {
+            chosen.insert(site.name.clone(), ChosenTime { window, when: d.when });
+        }
+        if d.when > now {
+            wake = wake.min(d.when);
+            continue;
+        }
+        let Some(_guard) = IssuingGuard::try_acquire(&site.name) else {
+            debug!(site = %site.name, "certificate already being issued; checking again soon");
+            wake = wake.min(now + MIN_SLEEP);
+            continue;
+        };
+        info!(site = %site.name, "renewing certificate");
+        match iss.issue(&site.hosts, &cfg.cert_dir(), &providers, d.replaces).await {
+            Ok(_) => {
+                failing.remove(&site.name);
+                chosen.remove(&site.name);
+                renewed = true;
+            }
+            Err(e) => {
+                let f = failing.entry(site.name.clone()).or_insert(Failing { failures: 0, retry_at: now });
+                f.failures += 1;
+                let wait = backoff(f.failures);
+                f.retry_at = SystemTime::now() + wait;
+                wake = wake.min(f.retry_at);
+                warn!(
+                    site = %site.name,
+                    attempt = f.failures,
+                    retry_in_minutes = wait.as_secs() / 60,
+                    error = %format!("{e:#}"),
+                    "certificate renewal failed"
+                );
+            }
+        }
+    }
+
+    if renewed {
+        match tls::CertStore::from_config(cfg, &tls::provider(cfg.server.pq)) {
+            Ok((store, _missing)) => {
+                resolver.replace(store);
+                info!("reloaded certificates");
+            }
+            Err(e) => warn!(error = %format!("{e:#}"), "renewed, but reloading certificates failed"),
+        }
+    }
+    wake.duration_since(SystemTime::now()).unwrap_or_default().clamp(MIN_SLEEP, MAX_SLEEP)
 }
 
 #[cfg(test)]
@@ -651,6 +742,15 @@ mod tests {
     use std::sync::Mutex;
 
     const DAY: Duration = Duration::from_secs(86_400);
+
+    #[test]
+    fn one_order_per_site_at_a_time() {
+        let g = IssuingGuard::try_acquire("guard-test-site").unwrap();
+        assert!(IssuingGuard::try_acquire("guard-test-site").is_none());
+        assert!(IssuingGuard::try_acquire("guard-test-other").is_some());
+        drop(g);
+        assert!(IssuingGuard::try_acquire("guard-test-site").is_some());
+    }
 
     #[test]
     fn ari_window_parses_and_bounds_the_renewal_time() {

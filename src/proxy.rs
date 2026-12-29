@@ -4,11 +4,11 @@
 //! `proxy_buffering off` is how this always behaves), and WebSocket upgrades
 //! are tunnelled for sites that allow them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -28,6 +28,7 @@ use hyper_util::server::conn::auto;
 use ipnet::IpNet;
 use rustls::crypto::CryptoProvider;
 use rustls_pki_types::ServerName;
+use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -143,6 +144,56 @@ fn build_route(site: &Site, provider: Arc<CryptoProvider>) -> Result<Route> {
 pub struct Proxy {
     routes: ArcSwap<RouteTable>,
     trusted: Vec<IpNet>,
+    tap: Arc<AccessTap>,
+}
+
+/// Entries the access tap keeps.
+pub const TAP_CAPACITY: usize = 2000;
+
+/// One proxied request, as the access log records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccessEntry {
+    pub time: SystemTime,
+    pub site: String,
+    pub host: String,
+    pub client_ip: IpAddr,
+    pub method: String,
+    /// Path and query string.
+    pub path: String,
+    pub status: u16,
+}
+
+/// The most recent requests, in memory: for the dashboard, and to prove a
+/// request really reached this machine after a DNS change.
+#[derive(Debug, Default)]
+pub struct AccessTap {
+    entries: Mutex<VecDeque<AccessEntry>>,
+}
+
+impl AccessTap {
+    pub fn record(&self, entry: AccessEntry) {
+        let mut e = self.entries.lock().expect("access tap lock");
+        if e.len() >= TAP_CAPACITY {
+            e.pop_front();
+        }
+        e.push_back(entry);
+    }
+
+    /// Up to `n` entries, newest first.
+    pub fn recent(&self, n: usize) -> Vec<AccessEntry> {
+        self.entries.lock().expect("access tap lock").iter().rev().take(n).cloned().collect()
+    }
+
+    /// The newest entry whose path or host contains `needle`.
+    pub fn find(&self, needle: &str) -> Option<AccessEntry> {
+        self.entries
+            .lock()
+            .expect("access tap lock")
+            .iter()
+            .rev()
+            .find(|e| e.path.contains(needle) || e.host.contains(needle))
+            .cloned()
+    }
 }
 
 /// Everything needed to start serving one config.
@@ -213,7 +264,24 @@ pub async fn shutdown_signal() {
 
 impl Proxy {
     pub fn new(routes: RouteTable, trusted: Vec<IpNet>) -> Arc<Proxy> {
-        Arc::new(Proxy { routes: ArcSwap::from_pointee(routes), trusted })
+        Arc::new(Proxy { routes: ArcSwap::from_pointee(routes), trusted, tap: Arc::default() })
+    }
+
+    /// Recent requests through this proxy.
+    pub fn access_tap(&self) -> &Arc<AccessTap> {
+        &self.tap
+    }
+
+    fn tap(&self, route: &Route, host: &str, client_ip: IpAddr, method: &Method, path: &str, status: StatusCode) {
+        self.tap.record(AccessEntry {
+            time: SystemTime::now(),
+            site: route.site.clone(),
+            host: host.to_owned(),
+            client_ip,
+            method: method.to_string(),
+            path: path.to_owned(),
+            status: status.as_u16(),
+        });
     }
 
     /// Swap in a new route table; connections already open keep the old one.
@@ -293,6 +361,8 @@ impl Proxy {
         if route.force_https && trusted && visitor_used_http(req.headers()) {
             let target = format!("https://{host}{}", req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/"));
             if let Ok(location) = HeaderValue::from_str(&target) {
+                let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+                self.tap(&route, &host, client_ip, req.method(), path, StatusCode::PERMANENT_REDIRECT);
                 let mut resp = plain(StatusCode::PERMANENT_REDIRECT, "use https");
                 resp.headers_mut().insert(header::LOCATION, location);
                 return Ok(resp);
@@ -341,10 +411,13 @@ impl Proxy {
             Ok(resp) => resp,
             Err(e) => {
                 warn!(site = %route.site, error = %error_chain(&e), "upstream request failed");
+                info!(target: "ttp::access", site = %route.site, %client_ip, %method, %path, status = 502u16);
+                self.tap(&route, &host, client_ip, &method, &path, StatusCode::BAD_GATEWAY);
                 return Ok(plain(StatusCode::BAD_GATEWAY, "upstream unavailable"));
             }
         };
         info!(target: "ttp::access", site = %route.site, %client_ip, %method, %path, status = resp.status().as_u16());
+        self.tap(&route, &host, client_ip, &method, &path, resp.status());
 
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
             let Some(downstream) = downstream_upgrade else {
@@ -534,6 +607,32 @@ mod tests {
         assert!(!table.by_host.contains_key("blog.example.com"));
         let (_, missing) = crate::tls::CertStore::from_config(&cfg, &provider).unwrap();
         assert_eq!(missing, vec!["mac".to_string()]);
+    }
+
+    #[test]
+    fn access_tap_keeps_the_newest_entries() {
+        let tap = AccessTap::default();
+        let entry = |i: usize| AccessEntry {
+            time: SystemTime::now(),
+            site: "app".into(),
+            host: "app.example.com".into(),
+            client_ip: "192.0.2.1".parse().unwrap(),
+            method: "GET".into(),
+            path: format!("/?n={i}"),
+            status: 200,
+        };
+        for i in 0..TAP_CAPACITY + 5 {
+            tap.record(entry(i));
+        }
+        let recent = tap.recent(3);
+        assert_eq!(recent.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), {
+            let n = TAP_CAPACITY + 5;
+            vec![format!("/?n={}", n - 1), format!("/?n={}", n - 2), format!("/?n={}", n - 3)]
+        });
+        assert_eq!(tap.recent(usize::MAX).len(), TAP_CAPACITY);
+        assert!(tap.recent(usize::MAX).iter().all(|e| e.path != "/?n=4"), "the oldest entries are gone");
+        assert_eq!(tap.find(&format!("n={}", TAP_CAPACITY)).unwrap().status, 200);
+        assert!(tap.find("app.example.com").is_some());
     }
 
     #[test]

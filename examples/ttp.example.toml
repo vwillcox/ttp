@@ -71,6 +71,9 @@ hosts = ["photos.example.com"]
 upstream = "http://127.0.0.1:2342"
 exposure = "cloudflare"
 connector = "nas"
+# force_https and hsts are applied by the hub's proxy, which never sees this
+# site's traffic: use Cloudflare's Always Use HTTPS and HSTS zone settings.
+force_https = false
 
 # An upstream that requires mutual TLS with a private CA. ttp shows its client
 # certificate and only accepts a server certificate from that CA, verified as

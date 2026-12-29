@@ -1,7 +1,7 @@
 //! Work out what has to change at Cloudflare for one connector's tunnel,
 //! from the config and the live state. Pure: no API calls happen here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use anyhow::{Context, Result, bail};
@@ -21,6 +21,9 @@ pub struct LiveState {
     /// Records at each planned host's exact name.
     pub records: BTreeMap<String, Vec<DnsRecord>>,
     pub access_apps: Vec<AccessApp>,
+    /// Every CNAME, in any zone, that points at the tunnel: (zone ID, record).
+    /// Used to find records left behind by removed sites.
+    pub tunnel_cnames: Vec<(String, DnsRecord)>,
 }
 
 impl LiveState {
@@ -49,7 +52,16 @@ impl LiveState {
             }
             Err(e) => return Err(e.context("listing Access applications")),
         };
-        Ok(LiveState { account_id, zones, tunnel, ingress, records, access_apps })
+        let mut tunnel_cnames = Vec::new();
+        if let Some(t) = &tunnel {
+            let target = t.cname_target();
+            for zone in &zones {
+                for r in client.cnames_to(&zone.id, &target).await? {
+                    tunnel_cnames.push((zone.id.clone(), r));
+                }
+            }
+        }
+        Ok(LiveState { account_id, zones, tunnel, ingress, records, access_apps, tunnel_cnames })
     }
 }
 
@@ -91,6 +103,14 @@ pub enum Change {
         tunnel: String,
         old: Vec<DnsRecord>,
     },
+    /// A proxied CNAME to this tunnel whose host no enabled site uses any
+    /// more. Saved for rollback, then deleted. Nothing else is ever deleted.
+    DeleteCname {
+        zone_id: String,
+        host: String,
+        tunnel: String,
+        record: DnsRecord,
+    },
 }
 
 impl Change {
@@ -101,7 +121,7 @@ impl Change {
             Change::CreateTunnel { .. } => 0,
             Change::SetIngress { .. } => 1,
             Change::CreateAccessApp { .. } | Change::UpdateAccessApp { .. } => 2,
-            Change::CreateCname { .. } | Change::ReplaceWithCname { .. } => 3,
+            Change::CreateCname { .. } | Change::ReplaceWithCname { .. } | Change::DeleteCname { .. } => 3,
             // Removing a login only once traffic no longer depends on it is
             // not knowable here; do it last.
             Change::RemoveAccessApp { .. } => 4,
@@ -109,7 +129,7 @@ impl Change {
     }
 
     pub fn is_dns(&self) -> bool {
-        matches!(self, Change::CreateCname { .. } | Change::ReplaceWithCname { .. })
+        matches!(self, Change::CreateCname { .. } | Change::ReplaceWithCname { .. } | Change::DeleteCname { .. })
     }
 }
 
@@ -145,6 +165,10 @@ impl fmt::Display for Change {
                     old.join(", ")
                 )
             }
+            Change::DeleteCname { host, tunnel, .. } => write!(
+                f,
+                "DNS {host}: DELETE proxied CNAME → tunnel {tunnel} (no enabled site uses it; saved for rollback first)"
+            ),
         }
     }
 }
@@ -238,6 +262,15 @@ pub fn plan(cfg: &Config, connector: &str, live: &LiveState) -> Result<Vec<Chang
             }
         }
     }
+    // ttp's own logins for hosts that no enabled site has any more.
+    let enabled_hosts: HashSet<&str> =
+        cfg.sites.iter().filter(|s| s.enabled).flat_map(|s| s.hosts.iter().map(String::as_str)).collect();
+    for app in live.access_apps.iter().filter(|a| a.owned_by_ttp()) {
+        let host = app.domain.clone().unwrap_or_else(|| app.name.trim_start_matches("ttp: ").to_owned());
+        if !enabled_hosts.contains(host.as_str()) {
+            changes.push(Change::RemoveAccessApp { app_id: app.id.clone(), host });
+        }
+    }
 
     let target = live.tunnel.as_ref().map(Tunnel::cname_target);
     for site in &sites {
@@ -266,6 +299,31 @@ pub fn plan(cfg: &Config, connector: &str, live: &LiveState) -> Result<Vec<Chang
             } else {
                 Change::ReplaceWithCname { zone_id, host, tunnel, old: addr }
             });
+        }
+    }
+
+    // CNAMEs to this tunnel that no enabled site of this connector uses.
+    // A host now served by another connector is left alone: that
+    // connector's plan replaces the record, without a gap.
+    if let Some(target) = &target {
+        let planned: HashSet<&str> = sites.iter().flat_map(|s| s.hosts.iter().map(String::as_str)).collect();
+        let elsewhere: HashSet<&str> = cfg
+            .sites
+            .iter()
+            .filter(|s| s.enabled && s.exposure == Exposure::Cloudflare && s.connector != connector)
+            .flat_map(|s| s.hosts.iter().map(String::as_str))
+            .collect();
+        for (zone_id, r) in &live.tunnel_cnames {
+            let ours = r.record_type == "CNAME" && r.content.eq_ignore_ascii_case(target) && r.proxied == Some(true);
+            let name = r.name.to_ascii_lowercase();
+            if ours && !planned.contains(name.as_str()) && !elsewhere.contains(name.as_str()) {
+                changes.push(Change::DeleteCname {
+                    zone_id: zone_id.clone(),
+                    host: name,
+                    tunnel: tunnel_name.clone(),
+                    record: r.clone(),
+                });
+            }
         }
     }
 
@@ -404,6 +462,67 @@ mod tests {
     }
 
     #[test]
+    fn cnames_of_removed_hosts_are_deleted_and_nothing_else() {
+        let pi = site("blog", &["blog.example.com"], "http://127.0.0.1:8081", "pi");
+        let mut off = site("old", &["old.example.com"], "http://127.0.0.1:2", "hub");
+        off.enabled = false;
+        let cfg = cfg(vec![site("app", &["app.example.com"], "http://127.0.0.1:3100", "hub"), off, pi]);
+        let to_tunnel = |id: &str, name: &str| rec(id, name, "CNAME", "t-123.cfargotunnel.com", true);
+        let mut state = live(&[("app.example.com", vec![to_tunnel("r1", "app.example.com")])]);
+        state.tunnel = Some(tunnel());
+        state.ingress = vec![IngressRule {
+            hostname: "app.example.com".into(),
+            service: "https://127.0.0.1:8443".into(),
+            origin_server_name: Some("app.example.com".into()),
+        }];
+        state.tunnel_cnames = vec![
+            ("z1".into(), to_tunnel("r1", "app.example.com")),  // still in use
+            ("z1".into(), to_tunnel("r2", "gone.example.com")), // removed from the config
+            ("z1".into(), to_tunnel("r3", "old.example.com")),  // site disabled
+            ("z1".into(), to_tunnel("r4", "blog.example.com")), // moving to the pi: its plan replaces it
+            ("z1".into(), rec("r5", "dns-only.example.com", "CNAME", "t-123.cfargotunnel.com", false)),
+            ("z1".into(), rec("r6", "other.example.com", "CNAME", "t-999.cfargotunnel.com", true)),
+        ];
+        let changes = plan(&cfg, HUB, &state).unwrap();
+        let deleted: Vec<&str> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::DeleteCname { host, record, zone_id, tunnel } => {
+                    assert_eq!((zone_id.as_str(), tunnel.as_str()), ("z1", "ttp-hub"));
+                    assert_eq!(&record.name, host);
+                    Some(host.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, vec!["gone.example.com", "old.example.com"], "{changes:#?}");
+        let gone = changes.iter().find(|c| matches!(c, Change::DeleteCname { .. })).unwrap();
+        assert!(gone.is_dns() && gone.stage() == 3);
+        assert!(gone.to_string().starts_with("DNS gone.example.com: DELETE proxied CNAME → tunnel ttp-hub"));
+    }
+
+    #[test]
+    fn ttps_logins_for_removed_hosts_are_removed() {
+        let cfg = cfg(vec![site("app", &["app.example.com"], "http://127.0.0.1:3100", "hub")]);
+        let app = |id: &str, name: &str, domain: &str| AccessApp {
+            id: id.into(),
+            name: name.into(),
+            domain: Some(domain.into()),
+            app_type: Some("self_hosted".into()),
+            aud: None,
+            policies: vec![],
+        };
+        let mut state = live(&[("app.example.com", vec![])]);
+        state.access_apps = vec![
+            app("a1", "ttp: gone.example.com", "gone.example.com"),
+            app("a2", "Someone else's", "elsewhere.example.com"),
+        ];
+        let changes = plan(&cfg, HUB, &state).unwrap();
+        let removed: Vec<&Change> = changes.iter().filter(|c| matches!(c, Change::RemoveAccessApp { .. })).collect();
+        assert_eq!(removed, vec![&Change::RemoveAccessApp { app_id: "a1".into(), host: "gone.example.com".into() }]);
+    }
+
+    #[test]
     fn connector_sites_cannot_use_client_certificates() {
         let mut s = site("rob", &["rob.example.com"], "https://127.0.0.1:8783", "pi");
         s.upstream_tls = Some(UpstreamTls {
@@ -455,6 +574,7 @@ mod tests {
             name: name.into(),
             domain: Some(host.into()),
             app_type: Some("self_hosted".into()),
+            aud: None,
             policies: vec![super::super::AccessPolicy {
                 id: Some("p".into()),
                 decision: Some("allow".into()),
