@@ -239,9 +239,25 @@ pub async fn pq_page(State(s): State<AppState>, Extension(ctx): Extension<Ctx>) 
     html(pages::post_quantum(&chrome(&s, &ctx), &s.config()))
 }
 
+/// The header's tunnel panel. Inside `ttp serve` it answers from the hub's
+/// own view of cloudflared, so a slow API or a keychain prompt can't hold
+/// it up; Cloudflare's opinion is added only when it's already cached. The
+/// read-only `ttp ui` has no local tunnel, so it asks Cloudflare (bounded).
 pub async fn api_tunnel(State(s): State<AppState>) -> Json<serde_json::Value> {
-    let view = s.cloudflare(false).await;
-    let (state, label, detail) = view.tunnel_status(&s.config());
+    let cfg = s.config();
+    let (state, label, detail) = match s.backend.as_ref().and_then(|b| b.tunnel()) {
+        Some(t) => {
+            let (state, label, mut detail) = view::local_tunnel_status(&t);
+            if let Some(v) = s.cached_cloudflare()
+                && matches!(*v, view::CfView::Ready(_))
+            {
+                let (_, api, _) = v.tunnel_status(&cfg);
+                detail = format!("{detail}; Cloudflare reports {api}");
+            }
+            (state, label, detail)
+        }
+        None => s.cloudflare(false).await.tunnel_status(&cfg),
+    };
     Json(serde_json::json!({ "state": state, "label": label, "detail": detail }))
 }
 

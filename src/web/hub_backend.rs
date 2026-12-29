@@ -51,6 +51,10 @@ impl Backend for HubBackend {
         self.0.config()
     }
 
+    fn tunnel(&self) -> Option<crate::hub::TunnelStatus> {
+        Some(self.0.tunnel_status())
+    }
+
     async fn update_config(&self, actor: &str, what: &str, edit: ConfigEdit) -> Result<Arc<Config>> {
         self.0.update_config(actor, what, move |c| edit(c)).await
     }

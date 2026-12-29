@@ -80,6 +80,8 @@ struct Fake {
     events: StdMutex<Vec<String>>,
     /// How long a config edit takes.
     edit_delay: StdMutex<Duration>,
+    /// What the hub knows about its tunnel.
+    tunnel: StdMutex<Option<crate::hub::TunnelStatus>>,
 }
 
 impl Fake {
@@ -91,6 +93,7 @@ impl Fake {
             hold: Default::default(),
             events: StdMutex::default(),
             edit_delay: StdMutex::default(),
+            tunnel: StdMutex::default(),
         })
     }
 
@@ -177,6 +180,10 @@ impl Backend for Fake {
             ("compose.yaml".into(), b"services: {}\n".to_vec()),
             (".env".into(), format!("NAME={name}\n").into_bytes()),
         ])
+    }
+
+    fn tunnel(&self) -> Option<crate::hub::TunnelStatus> {
+        self.tunnel.lock().unwrap().clone()
     }
 }
 
@@ -439,6 +446,81 @@ async fn cloudflare_data_is_cached() {
     // A refresh straight away is ignored: the cache is younger than MIN_REFRESH.
     page(&s, &b, "/cloudflare?refresh=1").await;
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+}
+
+/// A fetcher that never finishes, like a keychain prompt nobody answers.
+fn stuck() -> Fetcher {
+    Arc::new(|_| Box::pin(std::future::pending::<CfView>()))
+}
+
+#[tokio::test]
+async fn a_stuck_cloudflare_fetch_gives_an_error_in_time_and_does_not_block_the_next_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state_in(cfg(vec![]), dir.path()).with_fetcher(stuck()).with_fetch_timeout(Duration::from_millis(200));
+    let b = sign_in(&s);
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), page(&s, &b, "/cloudflare"))
+        .await
+        .expect("the page answers within the fetch timeout");
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("didn&#39;t arrive within") || body.contains("didn't arrive within"), "{body}");
+    // The failure is kept briefly, so the next view answers at once.
+    let started = std::time::Instant::now();
+    let (status, _, _) =
+        tokio::time::timeout(Duration::from_secs(5), page(&s, &b, "/cloudflare")).await.expect("no hang");
+    assert_eq!(status, StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_millis(150), "served from the cached failure");
+}
+
+#[tokio::test]
+async fn the_tunnel_panel_answers_from_the_hub_while_cloudflare_is_stuck() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(cfg(vec![site("app", "app.example.com")]));
+    *fake.tunnel.lock().unwrap() = Some(crate::hub::TunnelStatus {
+        tunnel: "ttp-hub".into(),
+        needed: true,
+        running: true,
+        ready_connections: 4,
+        checked: Some(SystemTime::now()),
+        ..Default::default()
+    });
+    let s = writable(&fake, dir.path()).with_fetcher(stuck()).with_fetch_timeout(Duration::from_secs(30));
+    let b = sign_in(&s);
+    // A Cloudflare page view holds the fetch open in the background.
+    let (s2, b2) = (s.clone(), b.clone());
+    let pending = tokio::spawn(async move { page(&s2, &b2, "/cloudflare").await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (status, _, json) = tokio::time::timeout(Duration::from_secs(2), page(&s, &b, "/api/tunnel"))
+        .await
+        .expect("the tunnel panel doesn't wait for Cloudflare");
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    assert_eq!(v["label"], "connected", "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("4 edge connections"), "{v}");
+    pending.abort();
+
+    // With Cloudflare data cached, its view is added to the detail.
+    let s = writable(&fake, dir.path()).with_fetcher(fixed(ready));
+    let b = sign_in(&s);
+    page(&s, &b, "/cloudflare").await;
+    let (_, _, json) = page(&s, &b, "/api/tunnel").await;
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(v["detail"].as_str().unwrap().contains("Cloudflare reports healthy"), "{v}");
+}
+
+#[test]
+fn local_tunnel_states() {
+    use crate::hub::TunnelStatus;
+    let base = TunnelStatus { tunnel: "ttp-hub".into(), needed: true, ..Default::default() };
+    let down = TunnelStatus { error: Some("cloudflared not found".into()), ..base.clone() };
+    assert_eq!(view::local_tunnel_status(&down).0, "bad");
+    assert!(view::local_tunnel_status(&down).2.contains("cloudflared not found"));
+    let starting = TunnelStatus { running: true, ..base.clone() };
+    assert_eq!(view::local_tunnel_status(&starting).1, "starting");
+    let retrying = TunnelStatus { running: true, checked: Some(SystemTime::now()), ..base.clone() };
+    assert_eq!(view::local_tunnel_status(&retrying).0, "warn");
+    let unused = TunnelStatus { needed: false, ..base };
+    assert_eq!(view::local_tunnel_status(&unused).1, "not used");
 }
 
 #[tokio::test]

@@ -63,8 +63,11 @@ pub type Fetcher = Arc<dyn Fn(Arc<Config>) -> Pin<Box<dyn Future<Output = CfView
 
 /// Cloudflare data is cached this long, so page views don't hammer the API.
 pub const CACHE_TTL: Duration = Duration::from_secs(60);
-/// `?refresh` is honoured only once the cache is at least this old.
+/// `?refresh` is honoured only once the cache is at least this old. A
+/// failed fetch is kept only this long, so a fix shows up soon.
 const MIN_REFRESH: Duration = Duration::from_secs(10);
+/// The whole Cloudflare fetch (keychain, then API calls) gives up after this.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest request body accepted (forms and passkey responses are small).
 const MAX_BODY: usize = 256 * 1024;
 
@@ -101,6 +104,7 @@ pub struct AppState {
     backend: Option<Arc<dyn Backend>>,
     rollback_dir: PathBuf,
     fetcher: Fetcher,
+    fetch_timeout: Duration,
     cache: CfCache,
     auth: Arc<Auth>,
     audit: audit::Audit,
@@ -121,6 +125,7 @@ impl AppState {
             backend: None,
             rollback_dir: crate::cloudflare::apply::default_rollback_dir(),
             fetcher: Arc::new(|cfg: Arc<Config>| Box::pin(async move { view::fetch_cloudflare(&cfg).await })),
+            fetch_timeout: FETCH_TIMEOUT,
             cache: Arc::default(),
             auth: Arc::new(Auth::new(&data)),
             audit: audit::Audit::new(&data),
@@ -140,6 +145,12 @@ impl AppState {
 
     pub fn with_fetcher(mut self, fetcher: Fetcher) -> Self {
         self.fetcher = fetcher;
+        self
+    }
+
+    /// Give up on a Cloudflare fetch after `t` (tests).
+    pub fn with_fetch_timeout(mut self, t: Duration) -> Self {
+        self.fetch_timeout = t;
         self
     }
 
@@ -177,18 +188,34 @@ impl AppState {
         &self.auth
     }
 
-    /// Cached Cloudflare data. Concurrent requests share one fetch.
+    /// Cached Cloudflare data. Concurrent requests share one fetch, which
+    /// gives up after `fetch_timeout`, so nobody waits longer than that.
     async fn cloudflare(&self, refresh: bool) -> Arc<CfView> {
         let mut cache = self.cache.lock().await;
         if let Some((at, view)) = cache.as_ref() {
             let age = at.elapsed();
-            if age < CACHE_TTL && !(refresh && age >= MIN_REFRESH) {
+            let ttl = if matches!(**view, CfView::Ready(_)) { CACHE_TTL } else { MIN_REFRESH };
+            if age < ttl && !(refresh && age >= MIN_REFRESH) {
                 return view.clone();
             }
         }
-        let view = Arc::new((self.fetcher)(self.config()).await);
+        let fetch = (self.fetcher)(self.config());
+        let view = Arc::new(match tokio::time::timeout(self.fetch_timeout, fetch).await {
+            Ok(view) => view,
+            Err(_) => CfView::Error(format!(
+                "Cloudflare data didn't arrive within {} s; try Refresh in a moment",
+                self.fetch_timeout.as_secs()
+            )),
+        });
         *cache = Some((Instant::now(), view.clone()));
         view
+    }
+
+    /// Cloudflare data already fetched and still fresh, without waiting for
+    /// a fetch in progress.
+    fn cached_cloudflare(&self) -> Option<Arc<CfView>> {
+        let cache = self.cache.try_lock().ok()?;
+        cache.as_ref().filter(|(at, _)| at.elapsed() < CACHE_TTL).map(|(_, v)| v.clone())
     }
 
     /// Forget cached Cloudflare data after a change.

@@ -585,10 +585,15 @@ impl Drop for IssuingGuard {
 
 /// Where the renewal loop gets its DNS providers, asked again each cycle so a
 /// Cloudflare token stored after start-up turns renewal on without a restart.
-pub type ProviderSource = Arc<dyn Fn() -> Result<Vec<Arc<dyn Dns01>>> + Send + Sync>;
+/// Async, because reading the keychain can wait on a prompt.
+pub type ProviderSource = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Arc<dyn Dns01>>>> + Send>> + Send + Sync,
+>;
 
 /// How long to wait before asking for providers again when there are none.
 const NO_PROVIDER_RETRY: Duration = Duration::from_secs(3600);
+/// ... and when the keychain hasn't answered yet (a prompt on the hub).
+const KEYCHAIN_RETRY: Duration = Duration::from_secs(300);
 
 /// Keep every ACME certificate fresh, forever. The config is read again on
 /// every cycle, so edits apply; `wake` starts a cycle early (after an edit).
@@ -635,7 +640,7 @@ async fn renewal_cycle(
     if sites.is_empty() {
         return MAX_SLEEP;
     }
-    let providers = match providers() {
+    let providers = match providers().await {
         Ok(p) => {
             if *warned_no_provider {
                 info!("certificate renewal is on again");
@@ -648,7 +653,9 @@ async fn renewal_cycle(
                 warn!(error = %format!("{e:#}"), "certificate renewal is off until a DNS provider token is available");
             }
             *warned_no_provider = true;
-            return NO_PROVIDER_RETRY;
+            let waiting =
+                e.downcast_ref::<crate::cloudflare::TokenError>() == Some(&crate::cloudflare::TokenError::Waiting);
+            return if waiting { KEYCHAIN_RETRY } else { NO_PROVIDER_RETRY };
         }
     };
     // Connect lazily, and again if the directory changed: a CA outage at

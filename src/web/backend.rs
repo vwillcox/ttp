@@ -169,6 +169,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Files for running a connector's tunnel on its machine. They contain
     /// the tunnel token.
     async fn connector_bundle(&self, name: &str) -> Result<Vec<(String, Vec<u8>)>>;
+    /// The hub tunnel as this machine sees it (cloudflared and its edge
+    /// connections), without asking Cloudflare's API.
+    fn tunnel(&self) -> Option<crate::hub::TunnelStatus> {
+        None
+    }
 }
 
 #[cfg(test)]

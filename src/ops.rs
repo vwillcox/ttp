@@ -134,7 +134,7 @@ pub async fn issue_cert(hub: &Hub, site_name: &str, staging: bool, ctx: Option<&
         cfg.sites.iter().find(|s| s.name == site_name).with_context(|| format!("no site named {site_name:?}"))?.clone();
     let _guard = IssuingGuard::try_acquire(site_name)
         .with_context(|| format!("a certificate for {site_name:?} is being issued right now"))?;
-    let client = hub.api()?;
+    let client = hub.api().await?;
     let ca = if staging { "Let's Encrypt staging" } else { "Let's Encrypt" };
     say(ctx, format!("requesting a certificate for {} from {ca} (DNS-01 via Cloudflare)", site.hosts.join(", ")));
     let providers: Vec<Arc<dyn Dns01>> = vec![Arc::new(client)];
@@ -151,7 +151,7 @@ pub async fn issue_cert(hub: &Hub, site_name: &str, staging: bool, ctx: Option<&
 pub async fn plan(hub: &Hub, connector: &str) -> Result<Vec<Change>> {
     let cfg = hub.config();
     check_connector(&cfg, connector)?;
-    let client = hub.api()?;
+    let client = hub.api().await?;
     let live = LiveState::fetch(&client, &cfg, connector).await?;
     cloudflare::plan(&cfg, connector, &live)
 }
@@ -171,7 +171,7 @@ pub async fn apply(
     }
     let cfg = hub.config();
     check_connector(&cfg, connector)?;
-    let client = hub.api()?;
+    let client = hub.api().await?;
     let live = LiveState::fetch(&client, &cfg, connector).await?;
     let changes = cloudflare::plan(&cfg, connector, &live)?;
     let changes = if tunnel_only { only_tunnel(changes) } else { only_hosts(changes, hosts) };
@@ -202,7 +202,7 @@ pub async fn apply(
 
 /// Put back the DNS records saved in a rollback file.
 pub async fn rollback(hub: &Hub, file: &Path, ctx: Option<&JobCtx>) -> Result<Vec<String>> {
-    let client = hub.api()?;
+    let client = hub.api().await?;
     say(ctx, format!("rolling back {}", file.display()));
     let lines = cloudflare::rollback(&client, file).await?;
     for l in &lines {
@@ -301,7 +301,7 @@ pub async fn connector_bundle(hub: &Hub, name: &str) -> Result<Vec<(String, Vec<
     if name == HUB || !cfg.connectors.iter().any(|c| c.name == name) {
         bail!("no connector named {name:?}");
     }
-    let client = hub.api()?;
+    let client = hub.api().await?;
     let token = fetch_tunnel_token(&client, &cfg, name).await?;
     let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("ttp").join("tmp");
     std::fs::create_dir_all(&base)?;

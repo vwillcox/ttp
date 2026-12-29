@@ -13,7 +13,7 @@
 //! hub.restart_needed() -> Option<String>               // [server]/[ui] edits need a restart
 //! hub.jobs() -> &Jobs                                  // spawn / get / list / subscribe
 //! hub.access_tap() -> &AccessTap                       // recent(n) / find(needle)
-//! hub.api() -> Result<cloudflare::Client>              // keychain token, on demand
+//! hub.api().await -> Result<cloudflare::Client>        // keychain token, read once (bounded wait)
 //! hub.tunnel_status() -> TunnelStatus
 //! hub.ensure_tunnel().await, hub.wait_tunnel_ready(timeout).await
 //! hub.reload_certs() -> Result<Vec<String>>            // returns sites still without a certificate
@@ -34,7 +34,7 @@ use serde::Serialize;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-use crate::cloudflare::Client;
+use crate::cloudflare::{Client, TokenLoader};
 use crate::config::{Config, Exposure, HUB, PqPolicy};
 use crate::dns::Dns01;
 use crate::proxy::{self, Proxy, RouteTable};
@@ -138,8 +138,9 @@ impl Hub {
             warn!(error = %format!("{e:#}"), "the hub tunnel isn't running");
         }
 
-        let providers: acme::ProviderSource =
-            Arc::new(|| Ok(vec![Arc::new(Client::from_keychain()?) as Arc<dyn Dns01>]));
+        let providers: acme::ProviderSource = Arc::new(|| {
+            Box::pin(async { Ok(vec![Arc::new(TokenLoader::keychain().client().await?) as Arc<dyn Dns01>]) })
+        });
         tokio::spawn(acme::renewal_loop(hub.cfg.clone(), providers, hub.resolver.clone(), hub.renew_wake.clone()));
 
         tokio::spawn(poll_tunnel(Arc::downgrade(&hub)));
@@ -172,9 +173,11 @@ impl Hub {
     }
 
     /// A Cloudflare client with the API token from the keychain of this
-    /// session, read on every call.
-    pub fn api(&self) -> Result<Client> {
-        Client::from_keychain()
+    /// session. The token is read once and kept (forgotten on SIGHUP); a
+    /// keychain that doesn't answer (a prompt on the hub's screen) gives an
+    /// error after a bounded wait instead of blocking.
+    pub async fn api(&self) -> Result<Client> {
+        TokenLoader::keychain().client().await
     }
 
     /// Edit the config: `f` changes a copy, which is validated and its routes
@@ -315,7 +318,7 @@ impl Hub {
             let token = match tunnel::read_token_file(&path)? {
                 Some(token) => token,
                 None => {
-                    let client = self.api().map_err(|e| {
+                    let client = self.api().await.map_err(|e| {
                         anyhow!("no tunnel token at {} and no Cloudflare API token to fetch one: {e:#}", path.display())
                     })?;
                     let token = crate::ops::fetch_tunnel_token(&client, &cfg, HUB).await?;
@@ -442,6 +445,8 @@ async fn reload_on_sighup(hub: Weak<Hub>) {
     let Ok(mut hup) = signal(SignalKind::hangup()) else { return };
     while hup.recv().await.is_some() {
         let Some(hub) = hub.upgrade() else { return };
+        // Pick up a token changed with `ttp secret set cloudflare` too.
+        TokenLoader::keychain().forget();
         if let Err(e) = hub.reload_from_disk().await {
             warn!(error = %format!("{e:#}"), "SIGHUP: the config wasn't reloaded");
         }

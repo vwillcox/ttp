@@ -8,6 +8,7 @@
 
 pub mod apply;
 pub mod plan;
+pub mod token;
 
 use std::fmt;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use crate::tls;
 
 pub use apply::{RollbackFile, apply, rollback};
 pub use plan::{Change, LiveState, plan};
+pub use token::{TokenError, TokenLoader};
 
 const API: &str = "https://api.cloudflare.com/client/v4";
 const PER_PAGE: u32 = 50;
