@@ -106,10 +106,17 @@ enum SecretCmd {
         /// Store without checking it with the provider first.
         #[arg(long)]
         no_verify: bool,
+        /// Store in an owner-only file instead of the OS keychain. For hubs
+        /// nobody watches: on macOS the Keychain asks again after every update.
+        #[arg(long)]
+        file: bool,
     },
+    /// Move a credential from the OS keychain to an owner-only file (and
+    /// delete the keychain copy). Never prints the value.
+    MoveToFile { name: SecretName },
     /// Check a stored credential with its provider. Never prints the value.
     Check { name: SecretName },
-    /// Remove a stored credential.
+    /// Remove a stored credential, from its file and the OS keychain.
     Delete { name: SecretName },
 }
 
@@ -320,20 +327,47 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
 async fn secret(action: SecretCmd) -> Result<()> {
     match action {
-        SecretCmd::Set { name, no_verify } => {
+        SecretCmd::Set { name, no_verify, file } => {
             let value = secrets::read_from_user(name)?;
             if !no_verify {
                 verify(name, secrets::Secret::new(value.expose().to_owned())?).await?;
             }
-            secrets::store(name, &value)?;
-            println!("Saved the {} to the OS keychain.", name.label());
+            if file {
+                let path = secrets::store_file(name, &value)?;
+                println!("Saved the {} to {} (readable only by you).", name.label(), path.display());
+            } else {
+                secrets::store(name, &value)?;
+                println!("Saved the {} to the OS keychain.", name.label());
+                if secrets::file_path(name).exists() {
+                    println!(
+                        "Note: {} exists and is used instead; delete it to use the keychain.",
+                        secrets::file_path(name).display()
+                    );
+                }
+            }
+        }
+        SecretCmd::MoveToFile { name } => {
+            let value = secrets::load_keychain(name)?
+                .with_context(|| format!("no {} in the OS keychain to move", name.label()))?;
+            let path = secrets::store_file(name, &value)?;
+            println!("Saved the {} to {} (readable only by you).", name.label(), path.display());
+            match secrets::delete(name) {
+                Ok(_) => println!("Deleted the keychain copy."),
+                Err(e) => println!("Couldn't delete the keychain copy ({e:#}); the file is used regardless."),
+            }
         }
         SecretCmd::Check { name } => verify(name, secrets::require(name)?).await?,
         SecretCmd::Delete { name } => {
-            if secrets::delete(name)? {
-                println!("Deleted the {} from the OS keychain.", name.label());
-            } else {
-                println!("No {} was stored.", name.label());
+            let in_file = secrets::delete_file(name)?;
+            let in_keychain = secrets::delete(name)?;
+            match (in_file, in_keychain) {
+                (false, false) => println!("No {} was stored.", name.label()),
+                _ => println!(
+                    "Deleted the {}{}{}.",
+                    name.label(),
+                    if in_file { " file" } else { "" },
+                    if in_keychain { if in_file { " and keychain copy" } else { " from the OS keychain" } } else { "" }
+                ),
             }
         }
     }

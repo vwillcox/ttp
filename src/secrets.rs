@@ -1,9 +1,18 @@
-//! Provider credentials, kept in the OS keychain: the macOS Keychain, the
-//! Secret Service (gnome-keyring, KWallet) on Linux, or Windows Credential
-//! Manager. They never go in the config file, logs or command output.
+//! Provider credentials, kept in the OS keychain (the macOS Keychain, the
+//! Secret Service on Linux, Windows Credential Manager) or, if you choose,
+//! in an owner-only file under `<data dir>/ttp/secrets/`. They never go in
+//! the config file, logs or command output.
+//!
+//! The file is for unattended hubs. On macOS a Keychain item is tied to the
+//! exact build that was allowed to read it (unless the binary is signed with
+//! an Apple-issued certificate), so every update asks for "Always Allow"
+//! again, on a screen nobody may be watching. A file avoids that, at the
+//! cost that any process running as the same user can read it. When the
+//! file exists it wins over the keychain.
 
 use std::fmt;
 use std::io::{BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
@@ -81,17 +90,70 @@ fn entry(name: SecretName) -> Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, name.account()).context("opening the OS keychain")
 }
 
+/// Where the owner-only secret files live.
+pub fn secrets_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("ttp").join("secrets")
+}
+
+/// The owner-only file a secret is kept in, if it's kept in a file.
+pub fn file_path(name: SecretName) -> PathBuf {
+    file_in(&secrets_dir(), name)
+}
+
+fn file_in(dir: &Path, name: SecretName) -> PathBuf {
+    dir.join(name.account())
+}
+
+/// Save to the OS keychain.
 pub fn store(name: SecretName, secret: &Secret) -> Result<()> {
     entry(name)?
         .set_password(secret.expose())
         .with_context(|| format!("saving the {} to the OS keychain", name.label()))
 }
 
+/// Save to the owner-only file (0600, in a 0700 directory) and read it back.
+pub fn store_file(name: SecretName, secret: &Secret) -> Result<PathBuf> {
+    store_file_in(&secrets_dir(), name, secret)
+}
+
+fn store_file_in(dir: &Path, name: SecretName, secret: &Secret) -> Result<PathBuf> {
+    let path = file_in(dir, name);
+    crate::tunnel::write_token_file(&path, secret).with_context(|| format!("writing {}", path.display()))?;
+    match crate::tunnel::read_token_file(&path)? {
+        Some(back) if back.expose() == secret.expose() => Ok(path),
+        _ => bail!("{} didn't read back the same; not using it", path.display()),
+    }
+}
+
+/// The secret from its file if there is one, else from the OS keychain.
 pub fn load(name: SecretName) -> Result<Option<Secret>> {
+    if let Some(s) = load_file_in(&secrets_dir(), name)? {
+        return Ok(Some(s));
+    }
+    load_keychain(name)
+}
+
+fn load_file_in(dir: &Path, name: SecretName) -> Result<Option<Secret>> {
+    crate::tunnel::read_token_file(&file_in(dir, name))
+        .with_context(|| format!("reading the {} from its file", name.label()))
+}
+
+/// The secret from the OS keychain only.
+pub fn load_keychain(name: SecretName) -> Result<Option<Secret>> {
     match entry(name)?.get_password() {
         Ok(value) => Ok(Some(Secret::new(value)?)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading the {} from the OS keychain", name.label())),
+    }
+}
+
+/// Delete the secret's file. Ok(false) if there was none.
+pub fn delete_file(name: SecretName) -> Result<bool> {
+    let path = file_path(name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("deleting {}", path.display())),
     }
 }
 
@@ -128,6 +190,25 @@ pub fn read_from_user(name: SecretName) -> Result<Secret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_file_is_private_read_back_and_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        assert!(load_file_in(&secrets, SecretName::Cloudflare).unwrap().is_none(), "no file yet");
+        let path = store_file_in(&secrets, SecretName::Cloudflare, &Secret::new("tok_123".into()).unwrap()).unwrap();
+        assert_eq!(path, secrets.join("cloudflare-api-token"));
+        assert_eq!(load_file_in(&secrets, SecretName::Cloudflare).unwrap().unwrap().expose(), "tok_123");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&secrets).unwrap().permissions().mode() & 0o777, 0o700);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = load_file_in(&secrets, SecretName::Cloudflare).unwrap_err();
+            assert!(format!("{err:#}").contains("readable by other users"), "{err:#}");
+        }
+    }
 
     #[test]
     fn secrets_are_trimmed_validated_and_redacted() {

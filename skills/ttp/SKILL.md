@@ -94,6 +94,7 @@ that will use it:
 
 ```sh
 ttp secret set cloudflare        # hidden prompt; verifies the token first
+ttp secret move-to-file cloudflare   # unattended hub: owner-only file, no Keychain prompts after updates
 ```
 
 Afterwards, run `ttp secret check cloudflare` and report the status and

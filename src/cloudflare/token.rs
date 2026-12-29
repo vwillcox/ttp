@@ -35,7 +35,7 @@ impl std::fmt::Display for TokenError {
         match self {
             TokenError::Waiting if cfg!(target_os = "macos") => f.write_str(
                 "waiting for Keychain approval on the hub: on the Mac's screen, click Always Allow for ttp \
-                 (asked again after each update)",
+                 (asked again after each update; `ttp secret move-to-file cloudflare` stops the prompts)",
             ),
             TokenError::Waiting => {
                 f.write_str("couldn't read the Cloudflare token from the keyring: it hasn't answered yet")

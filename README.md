@@ -143,6 +143,12 @@ ttp secret set cloudflare      # hidden prompt; checks the token with Cloudflare
 ttp secret check cloudflare    # shows the token's status and expiry, never its value
 ```
 
+On a hub nobody watches, you can keep it in an owner-only file instead
+(`ttp secret set cloudflare --file`, or `ttp secret move-to-file cloudflare`
+to move an existing one). It goes in `<data dir>/ttp/secrets/` (0600). When
+the file exists it is used instead of the keychain. The trade-off: any
+process running as your user can read it.
+
 **2. Write the config.** A complete example:
 
 ```toml
@@ -477,6 +483,12 @@ cloudflared reports ready on the connector, run
 - **The Keychain isn't available over SSH.** SSH sessions get "User
   interaction is not allowed". Run `ttp secret set cloudflare` in
   Terminal on the Mac itself.
+- **Every update asks for Keychain access again.** macOS ties a Keychain
+  item to the exact build allowed to read it, unless the binary is signed
+  with an Apple-issued certificate; a self-signed one doesn't help. ttp
+  waits for the "Always Allow" click (the web UI says so) and renewals
+  pause meanwhile. On a hub you update often, run
+  `ttp secret move-to-file cloudflare` once to stop the prompts.
 - **Run `serve` as a LaunchAgent** in your logged-in session, so it can
   read the login Keychain for renewal. Put `/opt/homebrew/bin` on its
   `PATH` so it finds cloudflared.
