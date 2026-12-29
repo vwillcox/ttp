@@ -272,6 +272,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             for site in &built.missing_certs {
                 println!("  no certificate yet: {site}");
             }
+            for w in cfg.warnings() {
+                println!("  warning: {w}");
+            }
         }
         Cmd::Sites => {
             let cfg = Config::load(&config_path)?;

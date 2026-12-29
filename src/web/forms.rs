@@ -128,6 +128,24 @@ impl SiteForm {
         }
     }
 
+    /// Whether the form puts the site on the hub (where ttp's proxy serves it).
+    pub fn on_hub(&self) -> bool {
+        self.connector.is_empty() || self.connector == HUB
+    }
+
+    /// `force_https`, `hsts` and `hsts_subdomains` are applied by the hub's
+    /// proxy only, so for a connector site the posted values are ignored:
+    /// what's stored stays (nothing silently flips), and a new connector
+    /// site gets them off. The form shows them disabled; this makes a crafted
+    /// post harmless too.
+    pub fn keep_proxy_only_options(&mut self, stored: Option<&Site>) {
+        if self.on_hub() {
+            return;
+        }
+        (self.force_https, self.hsts, self.hsts_subdomains) =
+            stored.map_or((false, false, false), |s| (s.force_https, s.hsts, s.hsts_subdomains));
+    }
+
     /// The site this form describes. `enabled` carries over from the site
     /// being edited (new sites start enabled).
     pub fn to_site(&self, enabled: bool) -> Result<Site, String> {
@@ -219,6 +237,22 @@ fn check(name: &str, label: &str, on: bool, hint: &str) -> Html {
     }
 }
 
+/// A checkbox for an option only the hub's proxy applies: disabled (and so
+/// not posted) when the site is on a connector. app.js flips `disabled` when
+/// the connector select changes.
+fn hub_check(name: &str, label: &str, on: bool, hint: &str, on_hub: bool) -> Html {
+    html! {
+        label.check {
+            input type="checkbox" name=(name) value="on" checked[on] disabled[!on_hub] data-hub-only="1";
+            span { (label) }
+            @if !hint.is_empty() { span.hint { (hint) } }
+        }
+    }
+}
+
+pub const HUB_ONLY_NOTE: &str = "Applied by ttp's proxy on the hub only. For sites on a connector, use Cloudflare's \
+     Always Use HTTPS and HSTS settings for the zone.";
+
 fn text(name: &str, label: &str, value: &str, placeholder: &str, hint: &str) -> Html {
     html! {
         label.field {
@@ -238,6 +272,7 @@ pub fn render(f: &SiteForm, cfg: &Config, csrf: &str, error: Option<&str>) -> Ht
     };
     let connectors: Vec<String> =
         std::iter::once(HUB.to_owned()).chain(cfg.connectors.iter().map(|c| c.name.clone())).collect();
+    let on_hub = f.on_hub();
     html! {
         @if let Some(e) = error {
             div.callout.bad role="alert" { div { p.callout-title { "Not saved" } p.small { (e) } } }
@@ -269,7 +304,7 @@ pub fn render(f: &SiteForm, cfg: &Config, csrf: &str, error: Option<&str>) -> Ht
                     }
                     label.field {
                         span.label { "Connector" }
-                        select name="connector" {
+                        select name="connector" data-hub-switch="1" {
                             @for c in &connectors { option value=(c) selected[&f.connector == c] { (c) } }
                         }
                     }
@@ -277,10 +312,11 @@ pub fn render(f: &SiteForm, cfg: &Config, csrf: &str, error: Option<&str>) -> Ht
             }
             fieldset {
                 legend { "Behaviour" }
-                (check("force_https", "Redirect plain HTTP to HTTPS", f.force_https, ""))
+                (hub_check("force_https", "Redirect plain HTTP to HTTPS", f.force_https, "", on_hub))
+                (hub_check("hsts", "HSTS", f.hsts, "Browsers remember to use HTTPS for two years.", on_hub))
+                (hub_check("hsts_subdomains", "HSTS for subdomains too", f.hsts_subdomains, "", on_hub))
+                p.hint.hub-only-note data-hub-only-note="1" hidden[on_hub] { (HUB_ONLY_NOTE) }
                 (check("websockets", "WebSockets", f.websockets, ""))
-                (check("hsts", "HSTS", f.hsts, "Browsers remember to use HTTPS for two years."))
-                (check("hsts_subdomains", "HSTS for subdomains too", f.hsts_subdomains, ""))
                 (check("access", "Cloudflare Access login in front", f.access, "Uses cloudflare.access_emails."))
             }
             details.fold open[f.cert_files] {
@@ -365,6 +401,60 @@ mod tests {
         assert_eq!(t.server_name.as_deref(), Some("origin.app.internal"));
         assert!(!t.sni && t.min_tls == TlsVersion::V1_3);
         assert_eq!(back.hosts, site.hosts);
+    }
+
+    fn pi_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.connectors.push(crate::config::Connector { name: "pi".into(), description: None });
+        cfg
+    }
+
+    #[test]
+    fn a_connector_site_form_disables_the_proxy_only_boxes() {
+        let cfg = pi_cfg();
+        let mut f = SiteForm::blank();
+        f.connector = "pi".into();
+        f.hsts = true;
+        let page = render(&f, &cfg, "tok", None).into_string();
+        for name in ["force_https", "hsts", "hsts_subdomains"] {
+            let at = page.find(&format!(r#"name="{name}""#)).unwrap();
+            let tag = &page[page[..at].rfind('<').unwrap()..at + page[at..].find('>').unwrap()];
+            assert!(tag.contains("disabled"), "{name} is disabled: {tag}");
+        }
+        assert!(!page.contains(r#"data-hub-only-note="1" hidden"#), "the note is shown");
+        assert!(page.contains("Always Use HTTPS"));
+
+        let hub = render(&SiteForm::blank(), &cfg, "tok", None).into_string();
+        assert!(!hub.contains("disabled"), "nothing is disabled for a hub site");
+        assert!(hub.contains(r#"data-hub-only-note="1" hidden"#), "the note is hidden");
+    }
+
+    #[test]
+    fn a_post_cant_change_proxy_only_options_on_a_connector_site() {
+        let mut stored = post("name=blog&hosts=blog.example.com&upstream=http%3A%2F%2F127.0.0.1%3A2368&exposure=cloudflare&connector=pi&hsts=on")
+            .to_site(true)
+            .unwrap();
+        stored.force_https = false;
+        // A crafted post: turns everything on, and also drops hsts.
+        let mut f = post(
+            "name=blog&hosts=blog.example.com&upstream=http%3A%2F%2F127.0.0.1%3A2368&exposure=cloudflare&connector=pi&force_https=on&hsts_subdomains=on",
+        );
+        f.keep_proxy_only_options(Some(&stored));
+        let s = f.to_site(true).unwrap();
+        assert!(!s.force_https && s.hsts && !s.hsts_subdomains, "what was stored stays");
+
+        let mut new = post(
+            "name=n&hosts=n.example.com&upstream=http%3A%2F%2F127.0.0.1%3A1&exposure=cloudflare&connector=pi&force_https=on&hsts=on",
+        );
+        new.keep_proxy_only_options(None);
+        let s = new.to_site(true).unwrap();
+        assert!(!s.force_https && !s.hsts && !s.hsts_subdomains, "a new connector site gets them off");
+
+        let mut hub = post(
+            "name=h&hosts=h.example.com&upstream=http%3A%2F%2F127.0.0.1%3A1&exposure=cloudflare&connector=hub&hsts=on",
+        );
+        hub.keep_proxy_only_options(Some(&stored));
+        assert!(hub.to_site(true).unwrap().hsts && !hub.force_https, "hub sites take what was posted");
     }
 
     #[test]

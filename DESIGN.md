@@ -138,7 +138,7 @@ Implemented now:
 - **Upstream TLS always verified.** There is deliberately no "skip verification" option. Use `upstream_tls.ca` for self-signed backends.
 - **TLS 1.3 only by default. 0-RTT off** (early data can be replayed).
 - CONNECT rejected. Hop-by-hop headers stripped both ways. Timeouts on the TLS handshake (10 s), request headers (30 s) and upstream connect (10 s).
-- **Plain-HTTP visitors redirected.** When a site has `force_https` and a trusted peer (cloudflared) reports `CF-Visitor: {"scheme":"http"}`, ttp answers 308 to `https://`. Cloudflare's "Always Use HTTPS" zone setting isn't needed, so the API token needs no zone settings permission.
+- **Plain-HTTP visitors redirected.** When a site has `force_https` and a trusted peer (cloudflared) reports `CF-Visitor: {"scheme":"http"}`, ttp answers 308 to `https://`. Cloudflare's "Always Use HTTPS" zone setting isn't needed, so the API token needs no zone settings permission. This and HSTS apply to hub sites only: a connector's cloudflared goes straight to its upstream, so for connector sites they're zone settings in Cloudflare (`ttp check` and the web UI warn when a connector site sets them).
 - **One bad certificate doesn't stop every site.** A site whose certificate is missing or can't be loaded is logged and skipped.
 - **Only the hub's own sites are routed and certified by the hub.** Sites on another connector get no hub route and no ACME certificate.
 - **API token in the OS keychain** (macOS Keychain, Secret Service on Linux), set with `ttp secret set`, never printed. ACME account keys are 0600 files under the data dir, one account per ACME directory.
@@ -274,7 +274,7 @@ For many sites: set the ingress for all of them first (tunnel-wide change only),
 |---|---|
 | WebSockets support | `websockets = true` |
 | Force SSL | `force_https`: ttp redirects plain-HTTP visitors itself (from `CF-Visitor`) |
-| HSTS, HSTS subdomains | `hsts`, `hsts_subdomains` (2-year max-age, as NPM uses) |
+| HSTS, HSTS subdomains | `hsts`, `hsts_subdomains` (2-year max-age, as NPM uses; hub sites only) |
 | `proxy_buffering off` | Always the behaviour: ttp streams |
 | `proxy_ssl_*` in custom config | `[site.upstream_tls]` (CA, client certificate and key, server name, SNI, minimum TLS) |
 | Block common exploits | Cloudflare WAF managed rules |

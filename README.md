@@ -207,6 +207,10 @@ Site options:
 - `connector` (default `"hub"`), `enabled` (default true), `websockets` and
   `force_https` (default true; redirects visitors who used plain HTTP).
 - `hsts` and `hsts_subdomains`.
+- `force_https`, `hsts` and `hsts_subdomains` are applied by the hub's proxy,
+  so they have no effect on a connector site (cloudflared there goes straight
+  to the upstream). Use Cloudflare's Always Use HTTPS and HSTS zone settings
+  for those; `ttp check` and the web UI warn when they're set.
 - `access` (needs `cloudflare.access_emails`).
 - `notes`, a list of free text.
 

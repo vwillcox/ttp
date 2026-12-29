@@ -269,10 +269,11 @@ pub struct Site {
     pub enabled: bool,
     #[serde(default)]
     pub websockets: bool,
-    /// Redirect plain HTTP to HTTPS (enforced at Cloudflare's edge and on
-    /// any plain-HTTP LAN listener).
+    /// Redirect plain HTTP to HTTPS. Applied by the hub's proxy (from
+    /// cloudflared's `CF-Visitor`), so it has no effect on connector sites.
     #[serde(default = "yes")]
     pub force_https: bool,
+    /// Send `Strict-Transport-Security`. Hub sites only, like `force_https`.
     #[serde(default)]
     pub hsts: bool,
     #[serde(default)]
@@ -291,6 +292,28 @@ pub struct Site {
 
 fn default_connector() -> String {
     "hub".into()
+}
+
+impl Site {
+    /// Served through the hub's own proxy (as opposed to a connector's
+    /// cloudflared going straight to the upstream).
+    pub fn on_hub(&self) -> bool {
+        self.connector == HUB
+    }
+
+    /// The options only the hub's proxy applies (`force_https`, `hsts`,
+    /// `hsts_subdomains`) that are set on this site, by config key.
+    pub fn proxy_only_options(&self) -> Vec<&'static str> {
+        [("force_https", self.force_https), ("hsts", self.hsts), ("hsts_subdomains", self.hsts_subdomains)]
+            .into_iter()
+            .filter_map(|(k, on)| on.then_some(k))
+            .collect()
+    }
+
+    /// Proxy-only options set on a connector site, where they do nothing.
+    pub fn inert_options(&self) -> Vec<&'static str> {
+        if self.on_hub() { Vec::new() } else { self.proxy_only_options() }
+    }
 }
 
 fn yes() -> bool {
@@ -471,6 +494,31 @@ impl Config {
 }
 
 impl Config {
+    /// Settings that load fine but have no effect, one line per site. They
+    /// are warnings, not errors, so existing configs keep working.
+    pub fn warnings(&self) -> Vec<String> {
+        self.sites
+            .iter()
+            .filter_map(|site| {
+                let keys = site.inert_options();
+                (!keys.is_empty()).then(|| {
+                    format!(
+                        "site {:?} (connector {:?}): {} {} no effect: only the hub's proxy applies {}. \
+                         Use Cloudflare's Always Use HTTPS and HSTS settings for the zone, or set {} to false.",
+                        site.name,
+                        site.connector,
+                        keys.join(", "),
+                        if keys.len() == 1 { "has" } else { "have" },
+                        if keys.len() == 1 { "it" } else { "them" },
+                        if keys.len() == 1 { "it" } else { "them" },
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+impl Config {
     /// The UI may only be public behind Cloudflare Access: at the edge (a site
     /// with `access = true` serves the hostname) and in the UI itself (the
     /// Access token is checked on every request).
@@ -566,6 +614,30 @@ mod tests {
 
     fn site(name: &str, host: &str, upstream: &str) -> Site {
         toml::from_str(&format!("name = {name:?}\nhosts = [{host:?}]\nupstream = {upstream:?}")).unwrap()
+    }
+
+    #[test]
+    fn proxy_only_options_on_a_connector_site_are_warnings_not_errors() {
+        let mut hub = site("app", "app.example.com", "http://127.0.0.1:3000");
+        hub.hsts = true;
+        let mut pi = site("blog", "blog.example.com", "http://127.0.0.1:2368");
+        pi.connector = "pi".into();
+        pi.hsts = true;
+        pi.hsts_subdomains = true;
+        let mut quiet = site("wiki", "wiki.example.com", "http://127.0.0.1:3001");
+        quiet.connector = "pi".into();
+        quiet.force_https = false;
+        let mut cfg = Config { sites: vec![hub, pi, quiet], ..Default::default() };
+        cfg.connectors.push(Connector { name: "pi".into(), description: None });
+        cfg.validate().expect("still a valid config");
+        let w = cfg.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("\"blog\"") && w[0].contains("force_https, hsts, hsts_subdomains have no effect"),
+            "{}",
+            w[0]
+        );
+        assert!(cfg.sites[0].inert_options().is_empty(), "hub sites apply them");
     }
 
     #[test]

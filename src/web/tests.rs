@@ -1019,6 +1019,41 @@ async fn changes_run_one_at_a_time() {
 }
 
 #[tokio::test]
+async fn proxy_only_options_on_a_connector_site_are_shown_inert_and_cant_be_posted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut blog = site("blog", "blog.example.com");
+    blog.connector = "pi".into();
+    blog.force_https = false;
+    blog.hsts = true;
+    let mut c = cfg(vec![site("app", "app.example.com")]);
+    c.connectors.push(crate::config::Connector { name: "pi".into(), description: None });
+    c.sites.push(blog);
+    c.validate().unwrap();
+    let fake = Fake::new(c);
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+
+    let (_, _, body) = page(&s, &b, "/").await;
+    assert!(body.contains("not applied (connector site)"), "the card says so");
+    assert!(body.contains("Settings with no effect") && body.contains("site &quot;blog&quot;"), "the dashboard warns");
+
+    let (_, _, form) = page(&s, &b, "/sites/blog/edit").await;
+    assert!(form.contains("Always Use HTTPS"), "the form explains why the boxes are off");
+
+    let (status, _, body) = post(
+        &s,
+        &b,
+        "/sites/blog",
+        "name=blog&hosts=blog.example.com&upstream=http%3A%2F%2F127.0.0.1%3A3100&exposure=cloudflare&connector=pi&force_https=on&hsts_subdomains=on",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let saved = fake.config();
+    let blog = saved.sites.iter().find(|x| x.name == "blog").unwrap();
+    assert!(!blog.force_https && blog.hsts && !blog.hsts_subdomains, "the stored values stay");
+}
+
+#[tokio::test]
 async fn double_submits_are_harmless() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(cfg(vec![site("app", "app.example.com")]));

@@ -331,7 +331,9 @@ async fn save_site(s: AppState, ctx: Ctx, body: Bytes, original: Option<String>)
         form.name = o.clone();
     }
     let cfg = s.config();
-    let enabled = original.as_ref().and_then(|o| cfg.sites.iter().find(|x| &x.name == o)).is_none_or(|x| x.enabled);
+    let stored = original.as_ref().and_then(|o| cfg.sites.iter().find(|x| &x.name == o));
+    let enabled = stored.is_none_or(|x| x.enabled);
+    form.keep_proxy_only_options(stored);
     let c = chrome(&s, &ctx);
     let title = if original.is_some() { format!("Edit {}", form.name) } else { "Add a site".to_owned() };
     let fail = |err: String| {

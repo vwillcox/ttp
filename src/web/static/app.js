@@ -217,6 +217,24 @@
     };
   }
 
+  // --- site form: force_https/HSTS are applied by the hub's proxy only, so
+  // they're disabled (and not posted) when the site is on a connector. The
+  // server ignores them for connector sites either way.
+  document.querySelectorAll("select[data-hub-switch]").forEach((sel) => {
+    const form = sel.form;
+    if (!form) return;
+    const sync = () => {
+      const onHub = sel.value === "hub";
+      form.querySelectorAll("input[data-hub-only]").forEach((box) => {
+        box.disabled = !onHub;
+      });
+      form.querySelectorAll("[data-hub-only-note]").forEach((note) => {
+        note.hidden = onHub;
+      });
+    };
+    sel.addEventListener("change", sync);
+  });
+
   // --- tunnel status on the dashboard
   const value = document.getElementById("tunnel-status");
   if (value) {

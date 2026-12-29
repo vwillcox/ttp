@@ -205,6 +205,22 @@ fn flag(on: bool, label: &str) -> Html {
     }
 }
 
+/// A flag for an option only the hub's proxy applies: on a connector site
+/// it is shown as not applied, whatever the config says.
+fn hub_flag(site: &Site, on: bool, label: &str) -> Html {
+    if on && !site.on_hub() {
+        html! {
+            li.flag.off.inert title=(super::forms::HUB_ONLY_NOTE) {
+                (icon(I_DASH))
+                span { (label) }
+                span.hint { "not applied (connector site)" }
+            }
+        }
+    } else {
+        flag(on, label)
+    }
+}
+
 /// The site's buttons. `is_ui`: this site publishes the web UI itself, so
 /// it can't be edited, disabled or removed from here.
 fn site_actions(c: &Chrome, site: &Site, is_ui: bool) -> Html {
@@ -270,8 +286,8 @@ fn site_card(c: &Chrome, site: &Site, cert: &CertState, is_ui: bool) -> Html {
                 }
             }
             ul.flags aria-label="Settings" {
-                (flag(site.force_https, "Force HTTPS"))
-                (flag(site.hsts, "HSTS"))
+                (hub_flag(site, site.force_https, "Force HTTPS"))
+                (hub_flag(site, site.hsts || site.hsts_subdomains, "HSTS"))
                 (flag(site.websockets, "WebSockets"))
                 (flag(site.access, "Access login"))
             }
@@ -330,6 +346,16 @@ pub fn dashboard(c: &Chrome, cfg: &Config, certs: &[CertState], s: &Summary) -> 
                 div {
                     p.callout-title { "Read-only" }
                     p.small { "This UI was started with " code { "ttp ui" } ", which only shows things. The UI inside " code { "ttp serve" } " can add sites, issue certificates and move sites to their tunnels." }
+                }
+            }
+        }
+        @let warnings = cfg.warnings();
+        @if !warnings.is_empty() {
+            div.callout.warn role="note" {
+                (icon(I_ALERT))
+                div {
+                    p.callout-title { "Settings with no effect" }
+                    ul.small { @for w in &warnings { li { (w) } } }
                 }
             }
         }
