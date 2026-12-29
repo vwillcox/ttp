@@ -282,7 +282,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             for s in &cfg.sites {
                 let exposure = format!("{:?}", s.exposure).to_lowercase();
                 let name = if s.enabled { s.name.clone() } else { format!("{} (off)", s.name) };
-                println!("{name:<28} {exposure:<10} {:<9} {:<28} {}", s.connector, s.upstream, s.hosts.join(", "));
+                println!("{name:<28} {exposure:<10} {:<9} {:<28} {}", s.connector, s.serves(), s.hosts.join(", "));
             }
         }
         Cmd::ImportNpm { db, npm_data, force } => {

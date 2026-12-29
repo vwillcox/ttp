@@ -263,7 +263,7 @@ async fn dashboard_lists_sites_with_strict_headers() {
 #[tokio::test]
 async fn every_page_loads_only_local_resources() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = Fake::new(cfg(vec![site("app", "app.example.com")]));
+    let fake = Fake::new(redirect_cfg());
     let s = writable(&fake, dir.path());
     let b = sign_in(&s);
     for path in [
@@ -276,6 +276,11 @@ async fn every_page_loads_only_local_resources() {
         "/sites/app/edit",
         "/sites/app/move",
         "/sites/app/remove",
+        "/sites/old/edit",
+        "/sites/old/redirects",
+        "/sites/old/redirects?test=%2Fold%2Fx",
+        "/sites/old/redirects/1/edit",
+        "/sites/old/redirects/1/delete",
         "/connectors",
         "/jobs",
         "/jobs/1",
@@ -603,6 +608,8 @@ async fn login_is_required_everywhere() {
         "/sites/new",
         "/sites/app/edit",
         "/sites/app/move",
+        "/sites/app/redirects",
+        "/sites/app/redirects/1/edit",
         "/nope",
     ] {
         let (status, h, _) = send(router(s.clone()), get(path).body(Body::empty()).unwrap()).await;
@@ -613,9 +620,16 @@ async fn login_is_required_everywhere() {
         let (status, _, _) = send(router(s.clone()), get(path).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
     }
-    for path in
-        ["/sites", "/sites/app/toggle", "/sites/app/move", "/cloudflare/apply", "/logout", "/auth/step-up/start"]
-    {
+    for path in [
+        "/sites",
+        "/sites/app/toggle",
+        "/sites/app/move",
+        "/sites/app/redirects",
+        "/sites/app/redirects/1/delete",
+        "/cloudflare/apply",
+        "/logout",
+        "/auth/step-up/start",
+    ] {
         let req = Request::post(path)
             .header("host", HOST)
             .header("origin", ORIGIN)
@@ -1132,6 +1146,715 @@ async fn the_ui_never_changes_its_own_site_or_ui_section() {
         Ok(())
     });
     edit(&mut cfg).unwrap();
+}
+
+/// A redirect site, as the config file has it.
+fn redirect_site(name: &str, host: &str) -> Site {
+    let s: Site = toml::from_str(&format!(
+        r#"
+        name = {name:?}
+        hosts = [{host:?}]
+        exposure = "cloudflare"
+        [redirect]
+        default = "https://blog.example.com/"
+        [[redirect.rule]]
+        path = "^/old/(.*)$"
+        to = "https://blog.example.com/new/$1"
+        [[redirect.rule]]
+        path = "^/$"
+        query = '(?:^|&)p=42(?:&|$)'
+        to = "https://blog.example.com/post/archiving"
+        status = 302
+        note = "the short link"
+        [[redirect.rule]]
+        path = '^/tag/([a-z-]+)/?$'
+        to = "https://blog.example.com/tag/$1"
+        "#
+    ))
+    .unwrap();
+    assert!(s.redirect.is_some() && s.upstream.is_empty());
+    s
+}
+
+/// A config with a proxy site, `app`, and a redirect site, `old`.
+fn redirect_cfg() -> Config {
+    cfg(vec![site("app", "app.example.com"), redirect_site("old", "old.example.com")])
+}
+
+fn redirect_of(fake: &Fake, name: &str) -> crate::config::Redirect {
+    fake.config().sites.iter().find(|x| x.name == name).and_then(|x| x.redirect.clone()).unwrap()
+}
+
+/// A redirect site's rule paths, as saved.
+fn rule_paths(fake: &Fake, name: &str) -> Vec<String> {
+    redirect_of(fake, name).rules.into_iter().map(|r| r.path).collect()
+}
+
+/// The fingerprint of the rules as saved now.
+fn fp_now(fake: &Fake, name: &str) -> String {
+    redirects::fingerprint(&redirect_of(fake, name))
+}
+
+/// The fingerprint a page's forms carry.
+fn page_fp(body: &str) -> String {
+    body.split("name=\"fp\" value=\"")
+        .nth(1)
+        .and_then(|x| x.split('"').next())
+        .expect("a form with the fingerprint")
+        .into()
+}
+
+/// Change the stored config as a hand edit of the file would.
+fn hand_edit(fake: &Fake, f: impl FnOnce(&mut Config)) {
+    let mut next = (*fake.config()).clone();
+    f(&mut next);
+    next.validate().unwrap();
+    *fake.cfg.lock().unwrap() = Arc::new(next);
+}
+
+#[tokio::test]
+async fn redirect_sites_get_a_rules_page_and_keep_their_other_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(redirect_cfg());
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    let before = toml::to_string(&*fake.config()).unwrap();
+
+    // The card says where it redirects, links to the rules, and has both
+    // Edit buttons.
+    let (status, _, body) = page(&s, &b, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let card = body.split("id=\"site-old\"").nth(1).and_then(|c| c.split("</article>").next()).expect("old's card");
+    assert!(card.contains("<dt>Redirects</dt>"), "{card}");
+    assert!(card.contains("3 rules, otherwise https://blog.example.com/"), "{card}");
+    assert!(!card.contains("<dt>Upstream</dt>"), "{card}");
+    assert!(!card.contains("config file"), "no note sends you to the config file: {card}");
+    assert!(card.contains("href=\"/sites/old/edit\"") && card.contains(">Edit rules<"), "{card}");
+    assert_eq!(card.matches("href=\"/sites/old/redirects\"").count(), 2, "the summary and the button: {card}");
+    assert!(card.contains("/sites/old/toggle") && card.contains("/sites/old/remove"), "{card}");
+    let app = body.split("id=\"site-app\"").nth(1).and_then(|c| c.split("</article>").next()).unwrap();
+    assert!(!app.contains("/redirects") && !app.contains("Edit rules"), "a proxy site has no rules: {app}");
+
+    // It can still be disabled and enabled again, keeping its rules...
+    let (status, _, body) = post(&s, &b, "/sites/old/toggle", "enabled=0").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let old = fake.config().sites.iter().find(|x| x.name == "old").cloned().unwrap();
+    assert!(!old.enabled && old.redirect.as_ref().is_some_and(|r| r.rules.len() == 3), "{old:?}");
+    assert_eq!(post(&s, &b, "/sites/old/toggle", "enabled=1").await.0, StatusCode::SEE_OTHER);
+    assert_eq!(toml::to_string(&*fake.config()).unwrap(), before, "back as it was");
+
+    // ...moved and removed.
+    let (status, _, body) = page(&s, &b, "/sites/old/move").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("<dt>Redirects</dt>") && !body.contains("<dt>Upstream</dt>"), "{body}");
+    assert_eq!(post(&s, &b, "/sites/old/move", "").await.0, StatusCode::SEE_OTHER);
+    assert_eq!(post(&s, &b, "/sites/old/remove", "").await.0, StatusCode::SEE_OTHER);
+    assert_eq!(fake.started(), ["move-site old", "remove-site old"]);
+
+    // The form can't make a site with no upstream, now that the config
+    // allows one for redirect sites, nor a redirect site.
+    for form in [
+        "name=bare&hosts=bare.example.com&upstream=&exposure=cloudflare&connector=hub",
+        "name=bare&hosts=bare.example.com&upstream=&exposure=cloudflare&connector=hub&kind=redirect",
+    ] {
+        let (status, _, body) = post(&s, &b, "/sites", form).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("Not saved") && body.contains("name=\"upstream\""), "a proxy site's form: {body}");
+    }
+    assert!(fake.config().sites.iter().all(|x| x.name != "bare"));
+}
+
+#[tokio::test]
+async fn the_rules_page_lists_every_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(redirect_cfg());
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    let (status, _, body) = page(&s, &b, "/sites/old/redirects").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("<code>old.example.com</code>"), "the hosts: {body}");
+    assert!(body.contains("<code class=\"wrap\">https://blog.example.com/</code>"), "the default: {body}");
+    assert!(body.contains("301 Moved Permanently"), "the status: {body}");
+    assert!(body.contains("Rules (3)"), "{body}");
+    for want in [
+        "^/old/(.*)$",
+        "https://blog.example.com/new/$1",
+        "(?:^|&amp;)p=42(?:&amp;|$)",
+        "https://blog.example.com/post/archiving",
+        "the short link",
+        "^/tag/([a-z-]+)/?$",
+    ] {
+        assert!(body.contains(want), "{want}: {body}");
+    }
+    let row = |n: usize| body.split(&format!("id=\"rule-{n}\"")).nth(1).and_then(|r| r.split("</tr>").next()).unwrap();
+    assert!(row(2).contains("<td><span title=\"302 Found\">302</span></td>"), "a rule's own status: {}", row(2));
+    assert!(row(1).contains("class=\"muted\""), "the site's status, muted: {}", row(1));
+
+    // Each row has its buttons; every change asks for a passkey and carries
+    // the fingerprint.
+    let fp = fp_now(&fake, "old");
+    assert_eq!(page_fp(&body), fp);
+    assert!(
+        body.contains("href=\"/sites/old/redirects/1/edit\"")
+            && body.contains("href=\"/sites/old/redirects/3/delete\"")
+    );
+    assert_eq!(body.matches("action=\"/sites/old/redirects/1/move\"").count(), 1, "rule 1 only moves down");
+    assert_eq!(body.matches("action=\"/sites/old/redirects/2/move\"").count(), 2);
+    assert_eq!(body.matches("action=\"/sites/old/redirects/3/move\"").count(), 1, "rule 3 only moves up");
+    assert!(body.contains("action=\"/sites/old/redirects\" data-step-up=\"1\""), "the add form: {body}");
+    assert!(body.contains("action=\"/sites/old/redirects/settings\" data-step-up=\"1\""), "the settings form");
+    assert!(body.contains("<option value=\"3\">Before rule 3</option>"), "the position choice");
+    assert!(body.contains("href=\"/sites/old/edit\""), "the site form");
+    assert_eq!(body.matches(&format!("name=\"fp\" value=\"{fp}\"")).count(), 4 + 2, "four moves, add, settings");
+
+    // Not for a proxy site, or a missing one.
+    for path in ["/sites/app/redirects", "/sites/nope/redirects", "/sites/app/redirects/1/edit"] {
+        let (status, _, body) = page(&s, &b, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(body.contains("No such redirect site"), "{path}: {body}");
+    }
+    for path in ["/sites/old/redirects/0/edit", "/sites/old/redirects/4/edit", "/sites/old/redirects/x/delete"] {
+        let (status, _, body) = page(&s, &b, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(body.contains("No such rule"), "{path}: {body}");
+    }
+
+    // A hundred rules are all there, each with its anchor.
+    let mut big = redirect_site("big", "big.example.com");
+    let r = big.redirect.as_mut().unwrap();
+    r.rules = (1..=100)
+        .map(|i| crate::config::RedirectRule {
+            path: format!(r"^/{i}/(\d+)/?$"),
+            query: None,
+            to: format!("https://blog.example.com/{i}/$1"),
+            status: None,
+            note: Some(format!("post {i}")),
+        })
+        .collect();
+    let s = writable(&Fake::new(cfg(vec![big])), dir.path());
+    let (status, _, body) = page(&s, &sign_in(&s), "/sites/big/redirects?test=%2F73%2F9").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Rules (100)") && body.contains("id=\"rule-100\"") && body.contains("post 100"));
+    assert!(body.contains("Rule 73 matches") && body.contains("<tr id=\"rule-73\" class=\"hit\">"), "{body}");
+}
+
+#[tokio::test]
+async fn the_rule_tester_names_the_rule_the_default_or_a_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodef = redirect_site("nodef", "nodef.example.com");
+    nodef.redirect.as_mut().unwrap().default = None;
+    let mut c = redirect_cfg();
+    c.sites.push(nodef);
+    c.validate().unwrap();
+    let fake = Fake::new(c);
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    let test = |path: &'static str, url: &str| {
+        let (s, b) = (s.clone(), b.clone());
+        let q = forms::urlencode(url);
+        async move { page(&s, &b, &format!("{path}?test={q}")).await }
+    };
+
+    // A full URL: the first rule, with its capture.
+    let (status, _, body) = test("/sites/old/redirects", "https://old.example.com/old/hello?utm=x#top").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Rule 1 matches") && body.contains("href=\"#rule-1\""), "{body}");
+    assert!(
+        body.contains("301 Moved Permanently to <code class=\"wrap\">https://blog.example.com/new/hello</code>"),
+        "{body}"
+    );
+    assert!(body.contains("<tr id=\"rule-1\" class=\"hit\">"), "the row is highlighted: {body}");
+    assert_eq!(body.matches("class=\"hit\"").count(), 1);
+    assert!(body.contains("value=\"https://old.example.com/old/hello?utm=x#top\""), "the input is kept");
+    assert!(
+        body.contains("<code class=\"wrap\">/old/hello</code> with the query <code class=\"wrap\">utm=x</code>"),
+        "{body}"
+    );
+    assert!(!body.contains("so the proxy wouldn"), "one of the site's hosts");
+
+    // A path with a query: the rule that matches the query too.
+    let (_, _, body) = test("/sites/old/redirects", "/?utm=x&p=42").await;
+    assert!(body.contains("Rule 2 matches") && body.contains("302 Found to"), "{body}");
+    assert!(body.contains("<tr id=\"rule-2\" class=\"hit\">"), "{body}");
+
+    // Nothing matches: the default, and no row is highlighted.
+    let (_, _, body) = test("/sites/old/redirects", "/?p=43").await;
+    assert!(body.contains("No rule matched: the default"), "{body}");
+    assert!(body.contains("301 Moved Permanently to <code class=\"wrap\">https://blog.example.com/</code>"), "{body}");
+    assert!(!body.contains("class=\"hit\""), "{body}");
+
+    // Without a default, a 404.
+    let (_, _, body) = test("/sites/nodef/redirects", "/nothing/here").await;
+    assert!(body.contains("no default: 404"), "{body}");
+    assert!(!body.contains("class=\"hit\""), "{body}");
+
+    // Another site's URL is still tested, with a word of warning.
+    let (_, _, body) = test("/sites/old/redirects", "https://elsewhere.example.net/tag/rust/").await;
+    assert!(body.contains("Rule 3 matches") && body.contains("so the proxy wouldn"), "{body}");
+
+    // No test, no result.
+    let (_, _, body) = page(&s, &b, "/sites/old/redirects?test=").await;
+    assert!(!body.contains("class=\"callout ok\"") && !body.contains("No rule matched"), "{body}");
+}
+
+#[tokio::test]
+async fn rules_are_added_edited_moved_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(redirect_cfg());
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    let fp = |fake: &Fake| fp_now(fake, "old");
+    let (_, _, body) = page(&s, &b, "/sites/old/redirects").await;
+
+    // Add at the end, with the fingerprint from the page.
+    let (status, h, body) = post(
+        &s,
+        &b,
+        "/sites/old/redirects",
+        &format!(
+            "fp={}&path=%5E%2Fnew%24&query=&to=https%3A%2F%2Fblog.example.com%2Ffresh&status=&note=added+here&before=",
+            page_fp(&body)
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(h[header::LOCATION], "/sites/old/redirects#rule-4");
+    assert_eq!(rule_paths(&fake, "old"), ["^/old/(.*)$", "^/$", "^/tag/([a-z-]+)/?$", "^/new$"]);
+    let added = &redirect_of(&fake, "old").rules[3];
+    assert_eq!(
+        (added.to.as_str(), added.status, added.note.as_deref()),
+        ("https://blog.example.com/fresh", None, Some("added here"))
+    );
+    assert_eq!(added.query, None, "a blank query is none");
+
+    // Add before rule 1.
+    let (status, h, body) = post(
+        &s,
+        &b,
+        "/sites/old/redirects",
+        &format!("fp={}&path=%5E%2Ffirst%24&to=https%3A%2F%2Fblog.example.com%2F1&status=308&before=1", fp(&fake)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(h[header::LOCATION], "/sites/old/redirects#rule-1");
+    assert_eq!(rule_paths(&fake, "old"), ["^/first$", "^/old/(.*)$", "^/$", "^/tag/([a-z-]+)/?$", "^/new$"]);
+    assert_eq!(redirect_of(&fake, "old").rules[0].status, Some(308));
+
+    // Edit rule 3: its form shows it as it is, and saving replaces it.
+    let (status, _, body) = page(&s, &b, "/sites/old/redirects/3/edit").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("action=\"/sites/old/redirects/3\"") && body.contains("value=\"the short link\""), "{body}");
+    assert!(body.contains("<option value=\"302\" selected>302 Found</option>"), "{body}");
+    assert!(!body.contains("name=\"before\""), "no position when editing");
+    let (status, h, body) = post(
+        &s,
+        &b,
+        "/sites/old/redirects/3",
+        &format!("fp={}&path=%5E%2F%24&query=%28%3F%3A%5E%7C%26%29p%3D7&to=https%3A%2F%2Fblog.example.com%2Fseven&status=&note=", page_fp(&body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(h[header::LOCATION], "/sites/old/redirects#rule-3");
+    let edited = &redirect_of(&fake, "old").rules[2];
+    assert_eq!(edited.query.as_deref(), Some("(?:^|&)p=7"));
+    assert_eq!(
+        (edited.to.as_str(), edited.status, edited.note.as_deref()),
+        ("https://blog.example.com/seven", None, None)
+    );
+
+    // Move rule 3 up, then rule 1 down.
+    let (status, h, _) = post(&s, &b, "/sites/old/redirects/3/move", &format!("fp={}&dir=up", fp(&fake))).await;
+    assert_eq!((status, h[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/sites/old/redirects#rule-2"));
+    assert_eq!(rule_paths(&fake, "old"), ["^/first$", "^/$", "^/old/(.*)$", "^/tag/([a-z-]+)/?$", "^/new$"]);
+    let (status, h, _) = post(&s, &b, "/sites/old/redirects/1/move", &format!("fp={}&dir=down", fp(&fake))).await;
+    assert_eq!((status, h[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/sites/old/redirects#rule-2"));
+    assert_eq!(rule_paths(&fake, "old"), ["^/$", "^/first$", "^/old/(.*)$", "^/tag/([a-z-]+)/?$", "^/new$"]);
+    // Not past either end.
+    let (status, _, body) = post(&s, &b, "/sites/old/redirects/1/move", &format!("fp={}&dir=up", fp(&fake))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("already first"), "{body}");
+
+    // Delete rule 5, after a confirmation page that shows it.
+    let (status, _, body) = page(&s, &b, "/sites/old/redirects/5/delete").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Delete rule 5 of old?") && body.contains("https://blog.example.com/fresh"), "{body}");
+    assert!(body.contains("action=\"/sites/old/redirects/5/delete\" class=\"inline\" data-step-up=\"1\""), "{body}");
+    let (status, h, body) = post(&s, &b, "/sites/old/redirects/5/delete", &format!("fp={}", page_fp(&body))).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(h[header::LOCATION], "/sites/old/redirects");
+    assert_eq!(rule_paths(&fake, "old"), ["^/$", "^/first$", "^/old/(.*)$", "^/tag/([a-z-]+)/?$"]);
+
+    // Settings: no default (404), and another status.
+    let (status, _, body) =
+        post(&s, &b, "/sites/old/redirects/settings", &format!("fp={}&default=&status=308", fp(&fake))).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let r = redirect_of(&fake, "old");
+    assert_eq!((r.default, r.status, r.rules.len()), (None, 308, 4));
+    let (status, _, body) = post(
+        &s,
+        &b,
+        "/sites/old/redirects/settings",
+        &format!("fp={}&default=https%3A%2F%2Fblog.example.com%2Fhome&status=301", fp(&fake)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(redirect_of(&fake, "old").default.as_deref(), Some("https://blog.example.com/home"));
+
+    // Each change is in the audit log, and the rest of the site is as it was.
+    let log = audit_lines(dir.path());
+    let entries: Vec<serde_json::Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let done: Vec<(&str, &str, &str)> = entries
+        .iter()
+        .map(|e| (e["action"].as_str().unwrap(), e["target"].as_str().unwrap(), e["outcome"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        done,
+        [
+            ("redirect.add", "old at the end", "ok"),
+            ("redirect.add", "old before rule 1", "ok"),
+            ("redirect.update", "old rule 3", "ok"),
+            ("redirect.move-up", "old rule 3", "ok"),
+            ("redirect.move-down", "old rule 1", "ok"),
+            ("redirect.delete", "old rule 5", "ok"),
+            ("redirect.settings", "old", "ok"),
+            ("redirect.settings", "old", "ok"),
+        ],
+        "{log}"
+    );
+    assert!(entries.iter().all(|e| e["passkey"] == "test"));
+    let old = fake.config().sites.iter().find(|x| x.name == "old").cloned().unwrap();
+    assert_eq!((old.hosts, old.upstream, old.enabled), (vec!["old.example.com".to_owned()], String::new(), true));
+}
+
+#[tokio::test]
+async fn a_bad_rule_is_shown_again_with_its_error_and_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(redirect_cfg());
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    let before = toml::to_string(&*fake.config()).unwrap();
+    let fp = fp_now(&fake, "old");
+
+    // An invalid regex, from the add form: the config's own message, with
+    // what was typed.
+    let (status, _, body) = post(
+        &s,
+        &b,
+        "/sites/old/redirects",
+        &format!(
+            "fp={fp}&path=%5E%2F%28unclosed%24&to=https%3A%2F%2Fblog.example.com%2F&status=&note=keep+me&before=2"
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body.contains("Not saved") && body.contains("redirect rule 2") && body.contains("unclosed group"),
+        "{body}"
+    );
+    assert!(body.contains("value=\"^/(unclosed$\"") && body.contains("value=\"keep me\""), "the input is kept: {body}");
+    assert!(body.contains("<option value=\"2\" selected>Before rule 2</option>"), "and the position: {body}");
+    assert!(body.contains(&format!("name=\"fp\" value=\"{fp}\"")), "with the fingerprint it was posted with");
+
+    // A target using a group the pattern lacks, from the edit form.
+    let (status, _, body) = post(
+        &s,
+        &b,
+        "/sites/old/redirects/1",
+        &format!("fp={fp}&path=%5E%2Fold%2F%28.*%29%24&to=https%3A%2F%2Fblog.example.com%2Fnew%2F%241&status=200"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("Edit rule 1 of old") && body.contains("action=\"/sites/old/redirects/1\""), "{body}");
+    assert!(body.contains("must be one of 301"), "{body}");
+    let (status, _, body) = post(
+        &s,
+        &b,
+        "/sites/old/redirects/1",
+        &format!("fp={fp}&path=%5E%2Fold%2F%28.*%29%24&to=https%3A%2F%2Fblog.example.com%2F%242"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("which the path pattern"), "{body}");
+    assert!(body.contains("value=\"https://blog.example.com/$2\""), "{body}");
+
+    // A form missing what a rule needs.
+    let (status, _, body) = post(&s, &b, "/sites/old/redirects", &format!("fp={fp}&path=&to=")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("needs a path pattern"), "{body}");
+
+    // Bad settings.
+    let (status, _, body) = post(
+        &s,
+        &b,
+        "/sites/old/redirects/settings",
+        &format!("fp={fp}&default=ftp%3A%2F%2Fexample.com%2F&status=301"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("must start with https://") && body.contains("value=\"ftp://example.com/\""), "{body}");
+
+    assert_eq!(toml::to_string(&*fake.config()).unwrap(), before, "nothing changed");
+
+    // Deleting the last rule of a site with no default leaves it nothing to do.
+    hand_edit(&fake, |c| {
+        let r = c.sites.iter_mut().find(|x| x.name == "old").unwrap().redirect.as_mut().unwrap();
+        r.default = None;
+        r.rules.truncate(1);
+    });
+    let before = toml::to_string(&*fake.config()).unwrap();
+    let (status, _, body) =
+        post(&s, &b, "/sites/old/redirects/1/delete", &format!("fp={}", fp_now(&fake, "old"))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("Delete rule 1 of old?") && body.contains("needs rules, a default, or both"), "{body}");
+    assert_eq!(toml::to_string(&*fake.config()).unwrap(), before, "nothing changed");
+    assert!(!audit_lines(dir.path()).contains("redirect."), "nothing was tried");
+}
+
+#[tokio::test]
+async fn a_change_from_a_stale_rules_page_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(redirect_cfg());
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    let (_, _, body) = page(&s, &b, "/sites/old/redirects").await;
+    let old_fp = page_fp(&body);
+
+    // Another tab moves rule 2 up...
+    let (status, _, _) = post(&s, &b, "/sites/old/redirects/2/move", &format!("fp={old_fp}&dir=up")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let after = toml::to_string(&*fake.config()).unwrap();
+
+    // ...so this page's rule numbers are wrong now, and every change from it
+    // is refused.
+    for (path, form) in [
+        ("/sites/old/redirects/1/delete", String::new()),
+        ("/sites/old/redirects/1/move", "dir=down".to_owned()),
+        ("/sites/old/redirects/1", "path=%5E%2Fx%24&to=https%3A%2F%2Fblog.example.com%2F".to_owned()),
+        ("/sites/old/redirects", "path=%5E%2Fx%24&to=https%3A%2F%2Fblog.example.com%2F&before=1".to_owned()),
+        ("/sites/old/redirects/settings", "default=&status=302".to_owned()),
+    ] {
+        let (status, _, body) = post(&s, &b, path, &format!("fp={old_fp}&{form}")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
+        assert!(body.contains("rules changed since you opened this page"), "{path}: {body}");
+        assert!(body.contains("href=\"/sites/old/redirects\""), "a link to open them again: {body}");
+    }
+    // No fingerprint at all is refused the same way.
+    assert_eq!(post(&s, &b, "/sites/old/redirects/1/delete", "").await.0, StatusCode::CONFLICT);
+    assert_eq!(toml::to_string(&*fake.config()).unwrap(), after, "nothing changed");
+
+    // A hand edit of the file counts too.
+    let fp = fp_now(&fake, "old");
+    hand_edit(&fake, |c| {
+        let r = c.sites.iter_mut().find(|x| x.name == "old").unwrap().redirect.as_mut().unwrap();
+        r.rules[0].note = Some("edited by hand".into());
+    });
+    let (status, _, _) = post(&s, &b, "/sites/old/redirects/1/delete", &format!("fp={fp}")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // And it's checked against the config the edit is applied to, not just
+    // the one the request started with: here the file changes while the
+    // change waits to be saved.
+    let fp = fp_now(&fake, "old");
+    *fake.edit_delay.lock().unwrap() = Duration::from_millis(150);
+    let (s1, b1, f1) = (s.clone(), b.clone(), fp.clone());
+    let pending =
+        tokio::spawn(async move { post(&s1, &b1, "/sites/old/redirects/1/delete", &format!("fp={f1}")).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    hand_edit(&fake, |c| {
+        let r = c.sites.iter_mut().find(|x| x.name == "old").unwrap().redirect.as_mut().unwrap();
+        r.rules.swap(0, 1);
+    });
+    let edited = toml::to_string(&*fake.config()).unwrap();
+    let (status, _, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("rules changed since you opened this page"), "{body}");
+    assert_eq!(toml::to_string(&*fake.config()).unwrap(), edited, "the hand edit stands, nothing deleted");
+    assert!(audit_lines(dir.path()).contains("refused: The rules changed"), "the refusal is audited");
+}
+
+#[tokio::test]
+async fn the_read_only_rules_page_has_no_forms_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = state_in(redirect_cfg(), dir.path());
+    let b = sign_in(&s);
+    let (status, _, body) = page(&s, &b, "/sites/old/redirects?test=%2Fold%2Fx").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("^/old/(.*)$") && body.contains("the short link"), "the rules are listed: {body}");
+    assert!(body.contains("Rule 1 matches") && body.contains("class=\"hit\""), "the tester works: {body}");
+    assert!(body.contains("method=\"get\" action=\"/sites/old/redirects\""), "its form is a GET");
+    for absent in
+        ["name=\"fp\"", "data-step-up", "/sites/old/redirects/1/", "Add a rule", "/sites/old/edit", "Edit site"]
+    {
+        assert!(!body.contains(absent), "{absent}: {body}");
+    }
+    let (_, _, body) = page(&s, &b, "/").await;
+    assert!(body.contains("href=\"/sites/old/redirects\""), "the card still links to the rules: {body}");
+    assert!(!body.contains("Edit rules"), "{body}");
+
+    for path in ["/sites/old/redirects/1/edit", "/sites/old/redirects/1/delete"] {
+        let (status, _, body) = page(&s, &b, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(body.contains("Read-only"), "{path}: {body}");
+    }
+    let fp = redirects::fingerprint(s.config().sites[1].redirect.as_ref().unwrap());
+    for path in [
+        "/sites/old/redirects",
+        "/sites/old/redirects/1",
+        "/sites/old/redirects/1/move",
+        "/sites/old/redirects/1/delete",
+        "/sites/old/redirects/settings",
+    ] {
+        let form = format!("fp={fp}&dir=up&path=%5E%2Fx%24&to=https%3A%2F%2Fblog.example.com%2F&status=301");
+        let (status, _, body) = post(&s, &b, path, &form).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(body.contains("Read-only"), "{path}: {body}");
+    }
+    assert!(audit_lines(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn rule_changes_need_a_recent_passkey_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(redirect_cfg());
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    s.auth().age_session(&b.id, Duration::from_secs(6 * 60));
+    let before = toml::to_string(&*fake.config()).unwrap();
+    let fp = fp_now(&fake, "old");
+    let rule = "path=%5E%2Fx%24&to=https%3A%2F%2Fblog.example.com%2F";
+    for (path, form) in [
+        ("/sites/old/redirects", rule.to_owned()),
+        ("/sites/old/redirects/1", rule.to_owned()),
+        ("/sites/old/redirects/2/move", "dir=up".to_owned()),
+        ("/sites/old/redirects/1/delete", String::new()),
+        ("/sites/old/redirects/settings", "default=&status=302".to_owned()),
+        ("/sites/old", "kind=redirect&hosts=old.example.com&exposure=lan".to_owned()),
+    ] {
+        let (status, _, body) = post(&s, &b, path, &format!("fp={fp}&{form}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert!(body.contains("Confirm with your passkey"), "{path}: {body}");
+    }
+    assert_eq!(toml::to_string(&*fake.config()).unwrap(), before, "nothing changed");
+
+    // The pages still show, and their forms ask for the passkey.
+    let (status, _, body) = page(&s, &b, "/sites/old/redirects/1/edit").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-step-up=\"1\""), "{body}");
+
+    // A fresh confirmation lets the same change through.
+    let fresh = sign_in(&s);
+    let (status, _, body) = post(&s, &fresh, "/sites/old/redirects/2/move", &format!("fp={fp}&dir=up")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(rule_paths(&fake, "old")[0], "^/$");
+}
+
+#[tokio::test]
+async fn the_site_form_edits_a_redirect_site_and_keeps_its_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(redirect_cfg());
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    let rules = fp_now(&fake, "old");
+
+    let (status, _, body) = page(&s, &b, "/sites/old/edit").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("name=\"kind\" value=\"redirect\""), "{body}");
+    assert!(body.contains("href=\"/sites/old/redirects\""), "a link to the rules: {body}");
+    for absent in ["name=\"upstream\"", "name=\"connector\"", "name=\"websockets\"", "name=\"tls_custom\""] {
+        assert!(!body.contains(absent), "{absent}: {body}");
+    }
+    assert!(body.contains("name=\"hsts\"") && body.contains("name=\"hosts\""), "{body}");
+    let (_, _, app) = page(&s, &b, "/sites/app/edit").await;
+    assert!(app.contains("name=\"kind\" value=\"proxy\"") && app.contains("name=\"upstream\""), "{app}");
+
+    // Saving it changes what the form shows and keeps the rules; proxy
+    // fields slipped into the post are ignored.
+    let (status, h, body) = post(
+        &s,
+        &b,
+        "/sites/old",
+        "kind=redirect&hosts=old.example.com%0D%0Awww.old.example.com&exposure=cloudflare&force_https=on&hsts=on&notes=kept&upstream=http%3A%2F%2F127.0.0.1%3A1&connector=pi&websockets=on&tls_custom=on",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(h[header::LOCATION], "/#site-old");
+    let old = fake.config().sites.iter().find(|x| x.name == "old").cloned().unwrap();
+    assert_eq!(old.hosts, ["old.example.com", "www.old.example.com"]);
+    assert!(old.hsts && old.force_https && !old.websockets && old.upstream_tls.is_none(), "{old:?}");
+    assert_eq!(
+        (old.upstream.as_str(), old.connector.as_str(), old.notes.clone()),
+        ("", "hub", vec!["kept".to_owned()])
+    );
+    assert_eq!(redirects::fingerprint(old.redirect.as_ref().unwrap()), rules, "the rules are untouched");
+    assert!(audit_lines(dir.path()).contains("site.update"));
+
+    // The rules kept are those in the config the edit is applied to, not
+    // those when the form was opened.
+    *fake.edit_delay.lock().unwrap() = Duration::from_millis(150);
+    let (s1, b1) = (s.clone(), b.clone());
+    let pending = tokio::spawn(async move {
+        post(&s1, &b1, "/sites/old", "kind=redirect&hosts=old.example.com&exposure=lan&force_https=on").await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    hand_edit(&fake, |c| {
+        let r = c.sites.iter_mut().find(|x| x.name == "old").unwrap().redirect.as_mut().unwrap();
+        r.rules.truncate(1);
+    });
+    assert_eq!(pending.await.unwrap().0, StatusCode::SEE_OTHER);
+    let old = fake.config().sites.iter().find(|x| x.name == "old").cloned().unwrap();
+    assert_eq!((old.exposure, old.redirect.unwrap().rules.len()), (Exposure::Lan, 1));
+}
+
+#[tokio::test]
+async fn a_site_form_for_the_wrong_kind_of_site_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(redirect_cfg());
+    let s = writable(&fake, dir.path());
+    let b = sign_in(&s);
+    let before = toml::to_string(&*fake.config()).unwrap();
+
+    // A redirect site's form posted for a proxy site, and a proxy site's
+    // form (or one from before forms said) for a redirect site.
+    for (path, form, why) in [
+        ("/sites/app", "kind=redirect&hosts=app.example.com&exposure=cloudflare", "no longer a redirect site"),
+        (
+            "/sites/old",
+            "kind=proxy&hosts=old.example.com&upstream=http%3A%2F%2F127.0.0.1%3A3100&exposure=cloudflare&connector=hub",
+            "has become a redirect site",
+        ),
+        (
+            "/sites/old",
+            "hosts=old.example.com&upstream=http%3A%2F%2F127.0.0.1%3A3100&exposure=cloudflare&connector=hub",
+            "has become a redirect site",
+        ),
+    ] {
+        let (status, _, body) = post(&s, &b, path, form).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path} {form}: {body}");
+        assert!(body.contains(why) && body.contains(&format!("href=\"{path}/edit\"")), "{body}");
+    }
+    assert_eq!(toml::to_string(&*fake.config()).unwrap(), before, "nothing changed");
+
+    // The same when the file changes while the save waits: the check is
+    // made on the config the edit is applied to.
+    *fake.edit_delay.lock().unwrap() = Duration::from_millis(150);
+    let (s1, b1) = (s.clone(), b.clone());
+    let pending = tokio::spawn(async move {
+        post(
+            &s1,
+            &b1,
+            "/sites/app",
+            "kind=proxy&hosts=app.example.com&upstream=http%3A%2F%2F127.0.0.1%3A3101&exposure=cloudflare&connector=hub",
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let made = redirect_site("app", "app.example.com");
+    hand_edit(&fake, |c| *c.sites.iter_mut().find(|x| x.name == "app").unwrap() = made);
+    let edited = toml::to_string(&*fake.config()).unwrap();
+    let (status, _, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("has become a redirect site"), "{body}");
+    assert_eq!(toml::to_string(&*fake.config()).unwrap(), edited, "its rules stay");
 }
 
 #[tokio::test]

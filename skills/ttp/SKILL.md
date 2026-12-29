@@ -128,6 +128,18 @@ For an HTTPS upstream with a private CA and mutual TLS, add
 `sni` and `min_tls`. Run `ttp check` after every edit, and `ttp sites` for
 an overview.
 
+To keep a deleted site's URLs working (in place of its `.htaccess` map),
+make it a redirect site: no `upstream`, connector `hub`, and a
+`[site.redirect]` table with an optional `default` and `status`, plus
+ordered `[[site.redirect.rule]]` entries (`path` regex, optional `query`
+regex, `to` URL with `$1` or `${name}` only after the host, optional
+`status` and `note`). Write patterns in single quotes; see the README's
+*Redirect sites*. Once the site exists, the web UI's Redirects page (**Edit
+rules** on its card) lists the rules, tests a URL against them, and adds,
+edits, moves and deletes rules; making a new redirect site is done in the
+file. Before switching DNS, check old URLs through the hub with
+`curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' --resolve <host>:8443:127.0.0.1 https://<host>:8443/<old path>`.
+
 Before going further, check the upstream answers from the machine that will
 proxy it, e.g. `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/`.
 

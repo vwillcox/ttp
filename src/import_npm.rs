@@ -184,6 +184,7 @@ fn to_site(row: Row, certs: &HashMap<i64, Cert>, npm_data: Option<&Path>) -> Res
         access: false,
         cert,
         upstream_tls,
+        redirect: None,
         notes,
     })
 }

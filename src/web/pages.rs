@@ -8,10 +8,11 @@ use super::audit::Entry;
 use super::auth::PasskeyInfo;
 use super::backend::{JobInfo, JobState};
 use super::forms::urlencode;
+use super::redirects::{self, FormCtx, RuleForm, SettingsForm, Tested};
 use super::view::{CertState, CfData, CfView, EXPIRY_WARNING_DAYS, PlanKind, RollbackEntry, Summary, exposure_label};
 use super::{Ctx, Via};
 use crate::acme;
-use crate::config::{CertSource, Config, Exposure, HUB, PqPolicy, Site, TlsVersion};
+use crate::config::{CertSource, Config, Exposure, HUB, PqPolicy, Redirect, RedirectRule, Site, TlsVersion};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
@@ -235,6 +236,7 @@ fn site_actions(c: &Chrome, site: &Site, is_ui: bool) -> Html {
         }
         div.card-actions {
             @if !is_ui { a.button.small href=(format!("{base}/edit")) { "Edit" } }
+            @if site.redirect.is_some() { a.button.small href=(format!("{base}/redirects")) { "Edit rules" } }
             @if site.enabled && site.exposure == Exposure::Cloudflare {
                 @if !is_ui { a.button.small.primary href=(format!("{base}/move")) { "Move to tunnel" } }
                 (post_form(c, &format!("{base}/verify"), "inline", false, html! { button.small type="submit" { "Verify" } }))
@@ -272,7 +274,11 @@ fn site_card(c: &Chrome, site: &Site, cert: &CertState, is_ui: bool) -> Html {
                 @for h in &site.hosts { li { code { (h) } } }
             }
             dl.facts {
-                div { dt { "Upstream" } dd { code { (site.upstream) } } }
+                @if site.redirect.is_some() {
+                    div { dt { "Redirects" } dd { a href=(format!("/sites/{}/redirects", urlencode(&site.name))) { (site.serves().trim_start_matches("redirects: ")) } } }
+                } @else {
+                    div { dt { "Upstream" } dd { code { (site.upstream) } } }
+                }
                 div { dt { "Connector" } dd { (site.connector) } }
                 div {
                     dt { "Certificate" }
@@ -829,7 +835,11 @@ pub fn move_site(c: &Chrome, site: &Site, view: &CfView) -> Html {
             h2 { "Hostnames" }
             ul.hosts { @for h in &site.hosts { li { code { (h) } } } }
             dl.facts.inline {
-                div { dt { "Upstream" } dd { code { (site.upstream) } } }
+                @if site.redirect.is_some() {
+                    div { dt { "Redirects" } dd { (site.serves().trim_start_matches("redirects: ")) } }
+                } @else {
+                    div { dt { "Upstream" } dd { code { (site.upstream) } } }
+                }
                 div { dt { "Connector" } dd { (site.connector) } }
             }
         }
@@ -878,6 +888,238 @@ pub fn remove_site(c: &Chrome, site: &Site) -> Html {
         }
     };
     layout(c, "Remove site", Nav::Sites, body)
+}
+
+/// A rule's status: its own, or the site's (muted).
+fn rule_status(rule: &RedirectRule, r: &Redirect) -> Html {
+    html! {
+        @match rule.status {
+            Some(code) => { span title=(redirects::status_label(code)) { (code) } }
+            None => { span.muted title=(format!("The site's status: {}", redirects::status_label(r.status))) { (r.status) } }
+        }
+    }
+}
+
+/// A rule's row buttons: edit, move up and down, delete.
+fn rule_actions(c: &Chrome, base: &str, n: usize, count: usize, fp: &str) -> Html {
+    let step = |dir: &str, label: &str, glyph: &str, possible: bool| {
+        html! {
+            @if possible {
+                (post_form(c, &format!("{base}/{n}/move"), "inline", true, html! {
+                    input type="hidden" name="fp" value=(fp);
+                    input type="hidden" name="dir" value=(dir);
+                    button.small.quiet type="submit" title=(label) aria-label=(format!("{label}: rule {n}")) { (glyph) }
+                }))
+            } @else {
+                button.small.quiet type="button" disabled aria-hidden="true" { (glyph) }
+            }
+        }
+    };
+    html! {
+        div.row-actions {
+            a.button.small href=(format!("{base}/{n}/edit")) aria-label=(format!("Edit rule {n}")) { "Edit" }
+            (step("up", "Move up", "↑", n > 1))
+            (step("down", "Move down", "↓", n < count))
+            a.button.small.danger href=(format!("{base}/{n}/delete")) aria-label=(format!("Delete rule {n}")) { "Delete" }
+        }
+    }
+}
+
+fn test_result(t: &Tested) -> Html {
+    html! {
+        @match &t.result {
+            Ok(Some(m)) => {
+                div.callout.ok role="status" {
+                    (icon(I_CHECK))
+                    div {
+                        @match m.rule {
+                            Some(n) => { p.callout-title { "Rule " (n) " matches · " a href=(format!("#rule-{n}")) { "show it" } } }
+                            None => { p.callout-title { "No rule matched: the default" } }
+                        }
+                        p { (redirects::status_label(m.status.as_u16())) " to " code.wrap { (m.to) } }
+                    }
+                }
+            }
+            Ok(None) => {
+                div.callout.warn role="status" {
+                    (icon(I_ALERT))
+                    div { p.callout-title { "No rule matched, and there's no default: 404" } }
+                }
+            }
+            Err(e) => {
+                div.callout.bad role="alert" {
+                    (icon(I_CROSS))
+                    div { p.callout-title { "The rules don't load" } pre.error-text { (e) } }
+                }
+            }
+        }
+        p.muted.small {
+            "Tested the path " code.wrap { (t.path) }
+            @if let Some(q) = &t.query { " with the query " code.wrap { (q) } } @else { " with no query" } "."
+        }
+        @if let Some(h) = &t.other_host {
+            p.muted.small { code { (h) } " isn't one of this site's hostnames, so the proxy wouldn't send that URL here." }
+        }
+    }
+}
+
+/// A redirect site's rules, with a URL tester and, in a writable UI, the
+/// forms that change them. `fp` is the rules' fingerprint, which every
+/// change carries.
+pub fn redirects(c: &Chrome, site: &Site, r: &Redirect, fp: &str, tested: Option<&Tested>) -> Html {
+    let base = format!("/sites/{}/redirects", urlencode(&site.name));
+    let hit = tested.and_then(|t| t.result.as_ref().ok()).and_then(Option::as_ref).and_then(|m| m.rule);
+    let queries = r.rules.iter().any(|x| x.query.is_some());
+    let notes = r.rules.iter().any(|x| x.note.is_some());
+    let count = r.rules.len();
+    let cx = FormCtx { site: &site.name, fp, csrf: c.csrf(), status: r.status, count };
+    let example = format!(
+        "https://{}/2019/05/17/hello-world/",
+        site.hosts.first().map_or("www.example.com", |h| h.trim_start_matches("*."))
+    );
+    let body = html! {
+        div.page-head.with-action {
+            div {
+                h1 { "Redirects: " (site.name) }
+                p.lede { "Every request to this site gets a redirect. Rules are tried in order against the request path, and the first match wins; requests no rule matches go to the default. The query string is never carried over." }
+            }
+            div.actions {
+                @if c.can_write() { a.button href=(format!("/sites/{}/edit", urlencode(&site.name))) { "Edit site" } }
+                a.button href=(format!("/#site-{}", slug(&site.name))) { "Back to sites" }
+            }
+        }
+        div.panels {
+            section.panel aria-labelledby="rsite-h" {
+                h2 #rsite-h { "Site" @if !site.enabled { " " span.badge.none.off { "disabled" } } }
+                ul.hosts aria-label="Hostnames" { @for h in &site.hosts { li { code { (h) } } } }
+                dl.facts.spaced {
+                    div {
+                        dt { "Default" }
+                        dd {
+                            @match &r.default {
+                                Some(d) => { code.wrap { (d) } }
+                                None => { "none: requests no rule matches get 404" }
+                            }
+                        }
+                    }
+                    div { dt { "Status" } dd { (redirects::status_label(r.status)) } }
+                    div { dt { "Rules" } dd { (count) } }
+                }
+            }
+            section.panel aria-labelledby="test-h" {
+                h2 #test-h { "Test a URL" }
+                form.test-form method="get" action=(base) {
+                    label.field {
+                        span.label { "URL or path" }
+                        input.mono type="text" name="test" value=(tested.map_or("", |t| t.input.as_str())) placeholder=(example) autocomplete="off" spellcheck="false";
+                        span.hint { "A full URL, or a path with an optional ?query. Spaces and non-ASCII characters are percent-encoded, as a browser would send them." }
+                    }
+                    button type="submit" { "Test" }
+                }
+                @if let Some(t) = tested { (test_result(t)) }
+            }
+        }
+        section.panel aria-labelledby="rules-h" {
+            h2 #rules-h { "Rules (" (count) ")" }
+            @if r.rules.is_empty() {
+                p.muted { "No rules: every request goes to the default." }
+            } @else {
+                table.rules {
+                    thead {
+                        tr {
+                            th.num scope="col" { "#" }
+                            th scope="col" { "Path" }
+                            @if queries { th scope="col" { "Query" } }
+                            th scope="col" { "To" }
+                            th scope="col" { "Status" }
+                            @if notes { th scope="col" { "Note" } }
+                            @if c.can_write() { th scope="col" { span.visually-hidden { "Actions" } } }
+                        }
+                    }
+                    tbody {
+                        @for (i, rule) in r.rules.iter().enumerate() {
+                            @let n = i + 1;
+                            tr id=(format!("rule-{n}")) class=[(hit == Some(n)).then_some("hit")] {
+                                td.num { (n) }
+                                td { code.wrap { (rule.path) } }
+                                @if queries { td { @if let Some(q) = &rule.query { code.wrap { (q) } } } }
+                                td { code.wrap { (rule.to) } }
+                                td { (rule_status(rule, r)) }
+                                @if notes { td.small { (rule.note.as_deref().unwrap_or("")) } }
+                                @if c.can_write() { td { (rule_actions(c, &base, n, count, fp)) } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        @if c.can_write() {
+            div.panels {
+                section.panel aria-labelledby="add-h" {
+                    h2 #add-h { "Add a rule" }
+                    (redirects::rule_form(&cx, &RuleForm::default(), None, false))
+                }
+                section.panel aria-labelledby="settings-h" {
+                    h2 #settings-h { "Settings" }
+                    (redirects::settings_form(&cx, &SettingsForm::from_redirect(r), false))
+                }
+            }
+            p.muted.small { "Each change is saved to the config and reloads the proxy at once, after you confirm with your passkey. The config file is rewritten without its comments; the previous file is kept in the config history." }
+        }
+    };
+    layout(c, &format!("Redirects: {}", site.name), Nav::Sites, body)
+}
+
+fn not_saved(e: &str) -> Html {
+    html! {
+        div.callout.bad role="alert" {
+            (icon(I_CROSS))
+            div { p.callout-title { "Not saved" } pre.error-text { (e) } }
+        }
+    }
+}
+
+/// A page with one rules form: editing a rule, or a form shown again with
+/// its error.
+pub fn redirect_form(c: &Chrome, site: &Site, title: &str, error: Option<&str>, form: &Html) -> Html {
+    let base = format!("/sites/{}/redirects", urlencode(&site.name));
+    let body = html! {
+        div.page-head {
+            h1 { (title) }
+            p.lede { a href=(base) { "All of " (site.name) "'s rules" } }
+        }
+        @if let Some(e) = error { (not_saved(e)) }
+        section.panel { (form) }
+    };
+    layout(c, title, Nav::Sites, body)
+}
+
+pub fn delete_rule(c: &Chrome, site: &Site, n: usize, rule: &RedirectRule, fp: &str, error: Option<&str>) -> Html {
+    let base = format!("/sites/{}/redirects", urlencode(&site.name));
+    let body = html! {
+        div.page-head {
+            h1 { "Delete rule " (n) " of " (site.name) "?" }
+            p.lede { "The rules after it move up one place. Requests it matched go to the next rule that matches, or to the default." }
+        }
+        @if let Some(e) = error { (not_saved(e)) }
+        section.panel {
+            dl.facts {
+                div { dt { "Path" } dd { code.wrap { (rule.path) } } }
+                @if let Some(q) = &rule.query { div { dt { "Query" } dd { code.wrap { (q) } } } }
+                div { dt { "To" } dd { code.wrap { (rule.to) } } }
+                @if let Some(code) = rule.status { div { dt { "Status" } dd { (redirects::status_label(code)) } } }
+                @if let Some(note) = &rule.note { div { dt { "Note" } dd { (note) } } }
+            }
+        }
+        div.actions {
+            (post_form(c, &format!("{base}/{n}/delete"), "inline", true, html! {
+                input type="hidden" name="fp" value=(fp);
+                button.danger type="submit" { "Delete rule" }
+            }))
+            a.button href=(format!("{base}#rule-{n}")) { "Cancel" }
+        }
+    };
+    layout(c, "Delete rule", Nav::Sites, body)
 }
 
 pub fn connectors(c: &Chrome, cfg: &Config, error: Option<&str>) -> Html {
