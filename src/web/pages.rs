@@ -91,7 +91,7 @@ pub fn layout(c: &Chrome, title: &str, nav: Nav, body: Html) -> Html {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="color-scheme" content="light dark";
-                meta name="referrer" content="no-referrer";
+                meta name="referrer" content=(super::REFERRER_POLICY);
                 @if let Some(t) = &c.csrf {
                     meta name="csrf-token" content=(t);
                     meta name="step-up-left" content=(c.step_up_left);

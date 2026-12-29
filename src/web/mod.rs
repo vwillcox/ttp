@@ -564,12 +564,17 @@ fn cross_site_subresource(h: &HeaderMap) -> bool {
         && !(get("sec-fetch-mode") == "navigate" && get("sec-fetch-dest") == "document")
 }
 
+pub(crate) const REFERRER_POLICY: &str = "same-origin";
+
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // Not "no-referrer": with that policy browsers send `Origin: null` on
+    // plain form posts (Fetch spec, non-CORS requests), and the Origin check
+    // refuses every form. "same-origin" still sends nothing to other sites.
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static(REFERRER_POLICY));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
     h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));

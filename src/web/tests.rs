@@ -254,6 +254,10 @@ async fn dashboard_lists_sites_with_strict_headers() {
     assert_eq!(h[header::CONTENT_SECURITY_POLICY], CSP);
     assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
     assert_eq!(h[header::CACHE_CONTROL], "no-store");
+    // "no-referrer" would make browsers send `Origin: null` on form posts,
+    // which the Origin check refuses: every form in the UI would fail.
+    assert_eq!(h[header::REFERRER_POLICY], "same-origin");
+    assert!(body.contains(r#"<meta name="referrer" content="same-origin">"#), "the meta tag agrees");
 }
 
 #[tokio::test]
