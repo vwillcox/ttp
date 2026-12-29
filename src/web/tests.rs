@@ -1019,7 +1019,7 @@ async fn changes_run_one_at_a_time() {
 }
 
 #[tokio::test]
-async fn proxy_only_options_on_a_connector_site_are_shown_inert_and_cant_be_posted() {
+async fn proxy_only_options_on_a_connector_site_are_shown_inert_and_cleared_on_save() {
     let dir = tempfile::tempdir().unwrap();
     let mut blog = site("blog", "blog.example.com");
     blog.connector = "pi".into();
@@ -1050,7 +1050,9 @@ async fn proxy_only_options_on_a_connector_site_are_shown_inert_and_cant_be_post
     assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
     let saved = fake.config();
     let blog = saved.sites.iter().find(|x| x.name == "blog").unwrap();
-    assert!(!blog.force_https && blog.hsts && !blog.hsts_subdomains, "the stored values stay");
+    assert!(!blog.force_https && !blog.hsts && !blog.hsts_subdomains, "saving turns them all off");
+    let (_, _, body) = page(&s, &b, "/").await;
+    assert!(!body.contains("Settings with no effect"), "and the warning goes");
 }
 
 #[tokio::test]

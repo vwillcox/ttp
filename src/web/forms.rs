@@ -134,16 +134,14 @@ impl SiteForm {
     }
 
     /// `force_https`, `hsts` and `hsts_subdomains` are applied by the hub's
-    /// proxy only, so for a connector site the posted values are ignored:
-    /// what's stored stays (nothing silently flips), and a new connector
-    /// site gets them off. The form shows them disabled; this makes a crafted
-    /// post harmless too.
-    pub fn keep_proxy_only_options(&mut self, stored: Option<&Site>) {
-        if self.on_hub() {
-            return;
+    /// proxy only, so saving a connector site turns them off, whatever was
+    /// posted or stored: they would do nothing, and leaving them on keeps
+    /// the "no effect" warning up with no way to clear it from the UI (the
+    /// form shows the boxes disabled). A crafted post can't turn them on.
+    pub fn clear_proxy_only_options(&mut self) {
+        if !self.on_hub() {
+            (self.force_https, self.hsts, self.hsts_subdomains) = (false, false, false);
         }
-        (self.force_https, self.hsts, self.hsts_subdomains) =
-            stored.map_or((false, false, false), |s| (s.force_https, s.hsts, s.hsts_subdomains));
     }
 
     /// The site this form describes. `enabled` carries over from the site
@@ -250,8 +248,8 @@ fn hub_check(name: &str, label: &str, on: bool, hint: &str, on_hub: bool) -> Htm
     }
 }
 
-pub const HUB_ONLY_NOTE: &str = "Applied by ttp's proxy on the hub only. For sites on a connector, use Cloudflare's \
-     Always Use HTTPS and HSTS settings for the zone.";
+pub const HUB_ONLY_NOTE: &str = "Applied by ttp's proxy on the hub only, so a site on a connector is saved with these \
+     off. Use Cloudflare's Always Use HTTPS and HSTS settings for the zone instead.";
 
 fn text(name: &str, label: &str, value: &str, placeholder: &str, hint: &str) -> Html {
     html! {
@@ -430,30 +428,24 @@ mod tests {
     }
 
     #[test]
-    fn a_post_cant_change_proxy_only_options_on_a_connector_site() {
-        let mut stored = post("name=blog&hosts=blog.example.com&upstream=http%3A%2F%2F127.0.0.1%3A2368&exposure=cloudflare&connector=pi&hsts=on")
-            .to_site(true)
-            .unwrap();
-        stored.force_https = false;
-        // A crafted post: turns everything on, and also drops hsts.
+    fn saving_a_connector_site_turns_proxy_only_options_off() {
+        // A crafted post turns everything on; a stored site may have them on
+        // from before. Either way a connector site is saved with them off,
+        // which is what clears the "no effect" warning.
         let mut f = post(
-            "name=blog&hosts=blog.example.com&upstream=http%3A%2F%2F127.0.0.1%3A2368&exposure=cloudflare&connector=pi&force_https=on&hsts_subdomains=on",
+            "name=blog&hosts=blog.example.com&upstream=http%3A%2F%2F127.0.0.1%3A2368&exposure=cloudflare&connector=pi&force_https=on&hsts=on&hsts_subdomains=on",
         );
-        f.keep_proxy_only_options(Some(&stored));
+        f.clear_proxy_only_options();
         let s = f.to_site(true).unwrap();
-        assert!(!s.force_https && s.hsts && !s.hsts_subdomains, "what was stored stays");
-
-        let mut new = post(
-            "name=n&hosts=n.example.com&upstream=http%3A%2F%2F127.0.0.1%3A1&exposure=cloudflare&connector=pi&force_https=on&hsts=on",
-        );
-        new.keep_proxy_only_options(None);
-        let s = new.to_site(true).unwrap();
-        assert!(!s.force_https && !s.hsts && !s.hsts_subdomains, "a new connector site gets them off");
+        assert!(!s.force_https && !s.hsts && !s.hsts_subdomains, "a connector site is saved with them off");
+        let mut cfg = pi_cfg();
+        cfg.sites.push(s);
+        assert!(cfg.warnings().is_empty(), "so the warning goes: {:?}", cfg.warnings());
 
         let mut hub = post(
             "name=h&hosts=h.example.com&upstream=http%3A%2F%2F127.0.0.1%3A1&exposure=cloudflare&connector=hub&hsts=on",
         );
-        hub.keep_proxy_only_options(Some(&stored));
+        hub.clear_proxy_only_options();
         assert!(hub.to_site(true).unwrap().hsts && !hub.force_https, "hub sites take what was posted");
     }
 

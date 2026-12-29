@@ -356,6 +356,7 @@ pub fn dashboard(c: &Chrome, cfg: &Config, certs: &[CertState], s: &Summary) -> 
                 div {
                     p.callout-title { "Settings with no effect" }
                     ul.small { @for w in &warnings { li { (w) } } }
+                    p.small.muted { "To clear one here, open the site with Edit and Save it: a site on a connector is saved with these off." }
                 }
             }
         }
