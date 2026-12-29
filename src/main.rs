@@ -1,0 +1,433 @@
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+
+use ttp::config::{Config, PqPolicy};
+use ttp::secrets::{self, SecretName};
+
+#[derive(Parser)]
+#[command(name = "ttp", version, about = "Tunnel-first, post-quantum reverse proxy manager")]
+struct Cli {
+    /// Config file [default: <platform config dir>/ttp/ttp.toml]
+    #[arg(long, short, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the hub: the proxy, cloudflared for the hub tunnel, certificate renewal and the dashboard.
+    Serve,
+    /// Run only the read-only web dashboard, until Ctrl-C.
+    Ui {
+        /// Address to listen on [default: ui.listen from the config, 127.0.0.1:7080].
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+    },
+    /// Run `ttp serve` as a background service (macOS LaunchAgent, Linux systemd user unit).
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
+    },
+    /// Issue certificates.
+    Cert {
+        #[command(subcommand)]
+        action: CertCmd,
+    },
+    /// Cloudflare tunnels, DNS and Access.
+    Cloudflare {
+        #[command(subcommand)]
+        action: CfCmd,
+    },
+    /// Files for running a tunnel connector on another machine.
+    Connector {
+        #[command(subcommand)]
+        action: ConnectorCmd,
+    },
+    /// Check the config, certificates and upstream TLS settings without serving.
+    Check,
+    /// List configured sites.
+    Sites,
+    /// Import proxy hosts from Nginx Proxy Manager's database.sqlite.
+    ImportNpm {
+        /// Path to a copy of NPM's database.sqlite.
+        db: PathBuf,
+        /// Directory on this machine holding a copy of NPM's /data folder,
+        /// used to rewrite file paths from its custom nginx settings.
+        #[arg(long)]
+        npm_data: Option<PathBuf>,
+        /// Overwrite the config file if it exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manage provider credentials in the OS keychain.
+    Secret {
+        #[command(subcommand)]
+        action: SecretCmd,
+    },
+    /// Connect to a TLS server and show whether the key exchange is post-quantum.
+    PqCheck {
+        /// host or host:port (port defaults to 443).
+        target: String,
+        /// Server name to send and verify, if different from the host.
+        #[arg(long)]
+        sni: Option<String>,
+        /// CA bundle to verify against instead of the public roots.
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// Offer only X25519MLKEM768, so a server without it fails.
+        #[arg(long)]
+        require_pq: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Store a credential. Prompts with hidden input, or reads one line from piped stdin.
+    Set {
+        name: SecretName,
+        /// Store without checking it with the provider first.
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// Check a stored credential with its provider. Never prints the value.
+    Check { name: SecretName },
+    /// Remove a stored credential.
+    Delete { name: SecretName },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install and start the service for this binary and config. Run it in the
+    /// logged-in desktop session on macOS, once certificates and tokens are in place.
+    Install,
+    /// Stop and remove the service.
+    Uninstall,
+    /// Show whether the service is running.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum CertCmd {
+    /// Issue (or re-issue) a site's certificate now, via DNS-01.
+    Issue {
+        /// The site's name in the config.
+        site: String,
+        /// Use Let's Encrypt's staging CA (untrusted certificates, saved under <cert_dir>/staging).
+        #[arg(long)]
+        staging: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CfCmd {
+    /// Show the account, zones, tunnels and ttp's Access apps. Read-only.
+    Status,
+    /// Show what `apply` would change for a connector. Read-only.
+    Plan {
+        #[arg(long, default_value = "hub")]
+        connector: String,
+    },
+    /// Make the planned changes. DNS replacements are saved for rollback first.
+    Apply {
+        #[arg(long, default_value = "hub")]
+        connector: String,
+        /// Only make DNS/Access changes for these hosts (tunnel and ingress always).
+        #[arg(long)]
+        host: Vec<String>,
+        /// Don't ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Put back the DNS records saved in a rollback file.
+    Rollback {
+        /// A rollback file written by `apply` (in <data dir>/ttp/rollback/).
+        file: PathBuf,
+        /// Don't ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Save a tunnel's run token to a 0600 file (default: where `serve` looks).
+    TunnelToken {
+        #[arg(long, default_value = "hub")]
+        connector: String,
+        /// Where to write it [default: <data dir>/ttp/tunnels/<tunnel>.token].
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConnectorCmd {
+    /// Write a docker compose / systemd bundle for a connector machine.
+    Bundle {
+        /// The connector's name in the config.
+        name: String,
+        /// Directory to write the bundle to (it contains the tunnel token).
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "ttp=info".into()))
+        .init();
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Runtime::new().expect("starting the async runtime");
+    match runtime.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
+    let config_path = cli.config.unwrap_or_else(Config::default_path);
+    match cli.cmd {
+        Cmd::Serve => ttp::ops::serve(Config::load(&config_path)?).await?,
+        Cmd::Ui { listen } => {
+            let cfg = Config::load(&config_path)?;
+            let listener = ttp::web::bind(&cfg, listen.unwrap_or(cfg.ui.listen)).await?;
+            println!("Dashboard: http://{}/  (read-only; Ctrl-C to stop)", listener.local_addr()?);
+            ttp::web::serve(listener, ttp::web::AppState::new(cfg), ttp::proxy::shutdown_signal()).await?;
+        }
+        Cmd::Service { action } => match action {
+            ServiceCmd::Install => {
+                Config::load(&config_path)?;
+                let spec = ttp::service::ServiceSpec::detect(&config_path)?;
+                for line in ttp::service::install(&spec)? {
+                    println!("{line}");
+                }
+            }
+            ServiceCmd::Uninstall => {
+                let home = dirs::home_dir().context("finding the home directory")?;
+                for line in ttp::service::uninstall(&home)? {
+                    println!("{line}");
+                }
+            }
+            ServiceCmd::Status => println!("{}", ttp::service::status()?),
+        },
+        Cmd::Cert { action } => cert(action, &Config::load(&config_path)?).await?,
+        Cmd::Cloudflare { action } => cloudflare(action, &Config::load(&config_path)?).await?,
+        Cmd::Connector { action } => connector(action, &Config::load(&config_path)?).await?,
+        Cmd::Check => {
+            let cfg = Config::load(&config_path)?;
+            let built = ttp::proxy::build(&cfg)?;
+            println!("{}: {} sites, config OK", config_path.display(), cfg.sites.len());
+            for site in &built.missing_certs {
+                println!("  no certificate yet: {site}");
+            }
+        }
+        Cmd::Sites => {
+            let cfg = Config::load(&config_path)?;
+            println!("{:<28} {:<10} {:<9} {:<28} HOSTS", "NAME", "EXPOSURE", "CONNECTOR", "UPSTREAM");
+            for s in &cfg.sites {
+                let exposure = format!("{:?}", s.exposure).to_lowercase();
+                let name = if s.enabled { s.name.clone() } else { format!("{} (off)", s.name) };
+                println!("{name:<28} {exposure:<10} {:<9} {:<28} {}", s.connector, s.upstream, s.hosts.join(", "));
+            }
+        }
+        Cmd::ImportNpm { db, npm_data, force } => {
+            if config_path.exists() && !force {
+                bail!("{} already exists; pass --force to overwrite it", config_path.display());
+            }
+            let sites = ttp::import_npm::import(&db, npm_data.as_deref())?;
+            let mut cfg = Config { sites, ..Default::default() };
+            cfg.normalize();
+            cfg.validate().context("the imported sites don't form a valid config")?;
+            cfg.save(&config_path)?;
+            let noted = cfg.sites.iter().filter(|s| !s.notes.is_empty()).count();
+            println!("Imported {} sites into {}", cfg.sites.len(), config_path.display());
+            println!("Every site is exposure = \"lan\": nothing is public until you choose cloudflare or vps.");
+            if noted > 0 {
+                println!("{noted} sites have notes about settings that need your attention.");
+            }
+        }
+        Cmd::Secret { action } => secret(action).await?,
+        Cmd::PqCheck { target, sni, ca, require_pq } => {
+            let addr = if target.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+                target.clone()
+            } else {
+                format!("{target}:443")
+            };
+            let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(&addr);
+            let name = sni.as_deref().unwrap_or(host.trim_start_matches('[').trim_end_matches(']'));
+            let pq = if require_pq { PqPolicy::Require } else { PqPolicy::Prefer };
+            let hs = ttp::tls::probe(&addr, name, ca.as_deref(), pq).await?;
+            let verdict = if hs.is_post_quantum() { "post-quantum" } else { "NOT post-quantum" };
+            println!(
+                "{addr}  {}  {}  {}  ALPN {}  => {verdict}",
+                hs.version,
+                hs.cipher_suite,
+                hs.key_exchange,
+                hs.alpn.as_deref().unwrap_or("-")
+            );
+            if !hs.is_post_quantum() {
+                return Ok(ExitCode::from(2));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn secret(action: SecretCmd) -> Result<()> {
+    match action {
+        SecretCmd::Set { name, no_verify } => {
+            let value = secrets::read_from_user(name)?;
+            if !no_verify {
+                verify(name, secrets::Secret::new(value.expose().to_owned())?).await?;
+            }
+            secrets::store(name, &value)?;
+            println!("Saved the {} to the OS keychain.", name.label());
+        }
+        SecretCmd::Check { name } => verify(name, secrets::require(name)?).await?,
+        SecretCmd::Delete { name } => {
+            if secrets::delete(name)? {
+                println!("Deleted the {} from the OS keychain.", name.label());
+            } else {
+                println!("No {} was stored.", name.label());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn verify(name: SecretName, value: secrets::Secret) -> Result<()> {
+    match name {
+        SecretName::Cloudflare => {
+            let status =
+                ttp::cloudflare::Client::new(value)?.verify_token().await.context("Cloudflare rejected the token")?;
+            let expires = status.expires_on.as_deref().unwrap_or("never");
+            println!("Cloudflare token {} is active (expires {expires}).", status.id);
+        }
+        SecretName::MythicBeasts => {
+            println!("Mythic Beasts keys can't be checked yet (phase 2); not verified.");
+        }
+    }
+    Ok(())
+}
+
+async fn cert(action: CertCmd, cfg: &Config) -> Result<()> {
+    match action {
+        CertCmd::Issue { site, staging } => {
+            let ca = if staging { "Let's Encrypt staging" } else { "Let's Encrypt" };
+            println!(
+                "Requesting a certificate for {site:?} from {ca} (DNS-01 via Cloudflare). Using ttp's ACME account means agreeing to the CA's subscriber agreement."
+            );
+            let issued = ttp::ops::cert_issue(cfg, &site, staging).await?;
+            println!("Issued: {} (expires {})", issued.fullchain.display(), ttp::acme::fmt_time(issued.not_after));
+        }
+    }
+    Ok(())
+}
+
+async fn cloudflare(action: CfCmd, cfg: &Config) -> Result<()> {
+    use ttp::cloudflare::{self as cf, Client};
+    match action {
+        CfCmd::Status => {
+            let client = Client::from_keychain()?;
+            let account = client.account_id(&cfg.cloudflare).await?;
+            println!("account {account}");
+            for z in client.zones().await? {
+                println!("  zone {:<22} {}", z.name, z.id);
+            }
+            let tunnels = client.tunnels(&account).await?;
+            if tunnels.is_empty() {
+                println!("  no tunnels");
+            }
+            for t in tunnels {
+                println!("  tunnel {:<20} {} {}", t.name, t.id, t.status.as_deref().unwrap_or("-"));
+            }
+            for app in client.access_apps(&account).await?.iter().filter(|a| a.name.starts_with("ttp: ")) {
+                println!("  access app {} ({})", app.name, app.domain.as_deref().unwrap_or("-"));
+            }
+        }
+        CfCmd::Plan { connector } => {
+            let (_, _, changes) = ttp::ops::cloudflare_plan(cfg, &connector).await?;
+            print_changes(&changes);
+        }
+        CfCmd::Apply { connector, host, yes } => {
+            let (client, live, changes) = ttp::ops::cloudflare_plan(cfg, &connector).await?;
+            let changes = ttp::ops::only_hosts(changes, &host);
+            print_changes(&changes);
+            if changes.is_empty() {
+                return Ok(());
+            }
+            confirm(&format!("Apply these {} changes at Cloudflare?", changes.len()), yes)?;
+            for line in cf::apply(&client, cfg, &live.account_id, &changes).await? {
+                println!("  done: {line}");
+            }
+        }
+        CfCmd::Rollback { file, yes } => {
+            let rb = cf::apply::read_rollback(&file)?;
+            println!("Restore {} to {} record(s) saved at {}:", rb.host, rb.old_records.len(), rb.created);
+            for r in &rb.old_records {
+                println!("  {r:?}");
+            }
+            confirm("Remove the tunnel CNAME and put these back?", yes)?;
+            let client = Client::from_keychain()?;
+            for line in cf::rollback(&client, &file).await? {
+                println!("  done: {line}");
+            }
+        }
+        CfCmd::TunnelToken { connector, out } => {
+            let out = out.unwrap_or_else(|| ttp::tunnel::token_file(&cfg.cloudflare.tunnel_name(&connector)));
+            ttp::ops::save_tunnel_token(cfg, &connector, &out).await?;
+            println!(
+                "Saved the {} tunnel token to {} (mode 0600).",
+                cfg.cloudflare.tunnel_name(&connector),
+                out.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn connector(action: ConnectorCmd, cfg: &Config) -> Result<()> {
+    match action {
+        ConnectorCmd::Bundle { name, out } => {
+            let client = ttp::cloudflare::Client::from_keychain()?;
+            let token = ttp::ops::fetch_tunnel_token(&client, cfg, &name).await?;
+            let bundle = ttp::tunnel::write_connector_bundle(&out, &name, &token)?;
+            println!("Wrote the {name} connector bundle to {}:", bundle.dir.display());
+            for f in &bundle.files {
+                println!("  {}", f.display());
+            }
+            println!("It contains the tunnel token: copy it to the connector over SSH and keep it private.");
+        }
+    }
+    Ok(())
+}
+
+fn print_changes(changes: &[ttp::cloudflare::Change]) {
+    if changes.is_empty() {
+        println!("Nothing to change.");
+    }
+    for (i, c) in changes.iter().enumerate() {
+        println!("{:>2}. {c}", i + 1);
+    }
+}
+
+fn confirm(question: &str, yes: bool) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("not confirmed: pass --yes to apply without a prompt");
+    }
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        bail!("cancelled");
+    }
+    Ok(())
+}

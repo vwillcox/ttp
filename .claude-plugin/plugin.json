@@ -1,0 +1,11 @@
+{
+  "name": "ttp",
+  "description": "Install and operate ttp, a tunnel-first, post-quantum reverse proxy manager for Cloudflare Tunnel, DNS, Access and Let's Encrypt, safely: plan first, explicit approval, canary migrations, no secret handling.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Vincent Willcox"
+  },
+  "homepage": "https://github.com/vwillcox/ttp",
+  "repository": "https://github.com/vwillcox/ttp",
+  "keywords": ["cloudflare", "cloudflare-tunnel", "reverse-proxy", "post-quantum", "lets-encrypt", "self-hosting", "skill"]
+}

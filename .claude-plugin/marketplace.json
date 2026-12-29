@@ -1,0 +1,22 @@
+{
+  "$schema": "https://code.claude.com/schemas/marketplace.json",
+  "name": "ttp",
+  "description": "ttp: tunnel-first, post-quantum reverse proxy manager, with a Claude Code skill to install and operate it.",
+  "owner": {
+    "name": "Vincent Willcox"
+  },
+  "plugins": [
+    {
+      "name": "ttp",
+      "source": "./",
+      "description": "Skill for installing ttp, migrating sites onto Cloudflare tunnels with it, and operating it safely.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Vincent Willcox"
+      },
+      "homepage": "https://github.com/vwillcox/ttp",
+      "repository": "https://github.com/vwillcox/ttp",
+      "keywords": ["cloudflare", "reverse-proxy", "post-quantum", "self-hosting"]
+    }
+  ]
+}

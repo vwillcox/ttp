@@ -1,0 +1,101 @@
+# Example ttp configuration. Copy to <platform config dir>/ttp/ttp.toml
+# (macOS: ~/Library/Application Support/ttp/ttp.toml, Linux: ~/.config/ttp/ttp.toml)
+# or pass --config. Check it with `ttp check`.
+#
+# Secrets never go in this file: private keys are referenced by path, and the
+# Cloudflare API token lives in the OS keychain (`ttp secret set cloudflare`).
+
+[server]
+# Where the TLS proxy listens. Keep the loopback address for cloudflared.
+# Add a LAN address (e.g. "[::]:443") only if LAN clients should connect
+# directly, with local DNS pointing the hostnames at this machine.
+listen = ["127.0.0.1:8443"]
+# "prefer": X25519MLKEM768 first, classical fallback for older clients.
+# "require": only X25519MLKEM768; clients without it fail the handshake.
+pq = "prefer"
+# Lowest TLS version accepted from clients: "1.3" (default) or "1.2".
+min_tls = "1.3"
+# Peers allowed to vouch for the client address via CF-Connecting-IP
+# (cloudflared on this machine). From anyone else, cf-* headers are stripped.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# Certificate store: <cert_dir>/<first host>/fullchain.pem and key.pem.
+# Defaults to the platform data directory.
+# cert_dir = "/var/lib/ttp/certs"
+
+[acme]
+# "production", "staging", or a directory URL.
+directory = "production"
+# Let's Encrypt's 45-day profile.
+profile = "tlsserver"
+# contact = ["mailto:admin@example.com"]
+
+[cloudflare]
+# Optional: found from your zones when omitted.
+# account_id = "0123456789abcdef0123456789abcdef"
+# Tunnels are named <tunnel_prefix>-<connector>: ttp-hub, ttp-nas, ...
+tunnel_prefix = "ttp"
+# Who may sign in to sites with `access = true` (Cloudflare Access).
+access_emails = ["you@example.com"]
+
+[ui]
+# The read-only dashboard, started by `ttp serve` (or alone with `ttp ui`).
+listen = "127.0.0.1:7080"
+
+# A second machine running only cloudflared (`ttp connector bundle nas --out ...`).
+[[connector]]
+name = "nas"
+description = "Storage box: cloudflared only, its ingress goes straight to local apps"
+
+# An app on the hub itself, reached over loopback.
+[[site]]
+name = "wiki"
+hosts = ["wiki.example.com"]
+upstream = "http://127.0.0.1:3000"
+exposure = "cloudflare"
+websockets = true
+hsts = true
+
+# Several names for one app; plain-HTTP visitors are redirected to https.
+[[site]]
+name = "shop"
+hosts = ["example.com", "www.example.com"]
+upstream = "http://127.0.0.1:8080"
+exposure = "cloudflare"
+force_https = true
+
+# An app on the connector machine, written from that machine's point of view.
+# Cloudflare's edge certificate covers it; the hub never serves it.
+[[site]]
+name = "photos"
+hosts = ["photos.example.com"]
+upstream = "http://127.0.0.1:2342"
+exposure = "cloudflare"
+connector = "nas"
+
+# An upstream that requires mutual TLS with a private CA. ttp shows its client
+# certificate and only accepts a server certificate from that CA, verified as
+# origin.app.internal, without SNI.
+[[site]]
+name = "game"
+hosts = ["game.example.net"]
+upstream = "https://127.0.0.1:9443"
+exposure = "cloudflare"
+hsts = true
+notes = ["Origin trusts only ttp's client certificate."]
+
+[site.upstream_tls]
+ca = "/etc/ttp/upstream/game/origin-ca.pem"
+client_cert = "/etc/ttp/upstream/game/client.pem"
+client_key = "/etc/ttp/upstream/game/client.key"
+server_name = "origin.app.internal"
+sni = false
+min_tls = "1.3"
+
+# Behind Cloudflare Access: visitors sign in with an email code first.
+[[site]]
+name = "admin"
+hosts = ["admin.example.com"]
+upstream = "http://127.0.0.1:9000"
+exposure = "cloudflare"
+access = true
+enabled = false

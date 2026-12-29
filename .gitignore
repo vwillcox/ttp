@@ -1,0 +1,7 @@
+/target
+# Personal deployment notes and anything secret stay local.
+DEPLOYMENT.local.md
+*.local.md
+*.token
+.env
+/ttp.toml
