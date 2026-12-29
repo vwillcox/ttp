@@ -23,11 +23,13 @@ struct Cli {
 enum Cmd {
     /// Run the hub: the proxy, cloudflared for the hub tunnel, certificate renewal and the dashboard.
     Serve,
-    /// Run only the read-only web dashboard, until Ctrl-C.
+    /// Run only the read-only web dashboard, until Ctrl-C (or enrol a passkey).
     Ui {
         /// Address to listen on [default: ui.listen from the config, 127.0.0.1:7080].
         #[arg(long)]
         listen: Option<std::net::SocketAddr>,
+        #[command(subcommand)]
+        action: Option<UiCmd>,
     },
     /// Run `ttp serve` as a background service (macOS LaunchAgent, Linux systemd user unit).
     Service {
@@ -87,6 +89,16 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum UiCmd {
+    /// Print a one-time code (valid 10 minutes) for enrolling a passkey in the web UI.
+    Enroll {
+        /// Label for the new passkey, e.g. "laptop".
+        #[arg(long, default_value = "passkey")]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum SecretCmd {
     /// Store a credential. Prompts with hidden input, or reads one line from piped stdin.
     Set {
@@ -138,8 +150,11 @@ enum CfCmd {
         #[arg(long, default_value = "hub")]
         connector: String,
         /// Only make DNS/Access changes for these hosts (tunnel and ingress always).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tunnel_only")]
         host: Vec<String>,
+        /// Only create the tunnel and set its ingress: no DNS or Access changes.
+        #[arg(long)]
+        tunnel_only: bool,
         /// Don't ask for confirmation.
         #[arg(long)]
         yes: bool,
@@ -192,11 +207,36 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode> {
     let config_path = cli.config.unwrap_or_else(Config::default_path);
     match cli.cmd {
-        Cmd::Serve => ttp::ops::serve(Config::load(&config_path)?).await?,
-        Cmd::Ui { listen } => {
+        Cmd::Serve => ttp::ops::serve(config_path.clone(), Config::load(&config_path)?).await?,
+        Cmd::Ui { action: Some(UiCmd::Enroll { name }), .. } => {
             let cfg = Config::load(&config_path)?;
-            let listener = ttp::web::bind(&cfg, listen.unwrap_or(cfg.ui.listen)).await?;
-            println!("Dashboard: http://{}/  (read-only; Ctrl-C to stop)", listener.local_addr()?);
+            let code = ttp::web::auth::create_enrolment(&ttp::web::store::default_data_dir(), &name)?;
+            let minutes = ttp::web::auth::ENROL_TTL.as_secs() / 60;
+            println!("Enrolment code for {name:?} (one passkey, valid {minutes} minutes):\n\n    {code}\n");
+            println!("Enter it at:");
+            println!(
+                "    http://localhost:{}/enroll   (on this machine, or through an SSH tunnel)",
+                cfg.ui.listen.port()
+            );
+            if let Some(host) = &cfg.ui.public_host {
+                println!("    https://{host}/enroll   (through Cloudflare Access)");
+            }
+            println!("\nA passkey works only at the address it was made on: enrol one for each.");
+        }
+        Cmd::Ui { listen, action: None } => {
+            let mut cfg = Config::load(&config_path)?;
+            // The UI answers only on its own port, so --listen replaces ui.listen.
+            if let Some(l) = listen {
+                cfg.ui.listen = l;
+            }
+            let listener = ttp::web::bind(&cfg, cfg.ui.listen).await?;
+            let addr = listener.local_addr()?;
+            let url = if addr.ip().is_loopback() {
+                format!("http://localhost:{}/", addr.port())
+            } else {
+                format!("http://{addr}/")
+            };
+            println!("Dashboard: {url}  (read-only; Ctrl-C to stop)");
             ttp::web::serve(listener, ttp::web::AppState::new(cfg), ttp::proxy::shutdown_signal()).await?;
         }
         Cmd::Service { action } => match action {
@@ -347,16 +387,22 @@ async fn cloudflare(action: CfCmd, cfg: &Config) -> Result<()> {
                 println!("  tunnel {:<20} {} {}", t.name, t.id, t.status.as_deref().unwrap_or("-"));
             }
             for app in client.access_apps(&account).await?.iter().filter(|a| a.name.starts_with("ttp: ")) {
-                println!("  access app {} ({})", app.name, app.domain.as_deref().unwrap_or("-"));
+                println!(
+                    "  access app {} ({}) aud={}",
+                    app.name,
+                    app.domain.as_deref().unwrap_or("-"),
+                    app.aud.as_deref().unwrap_or("-")
+                );
             }
         }
         CfCmd::Plan { connector } => {
             let (_, _, changes) = ttp::ops::cloudflare_plan(cfg, &connector).await?;
             print_changes(&changes);
         }
-        CfCmd::Apply { connector, host, yes } => {
+        CfCmd::Apply { connector, host, tunnel_only, yes } => {
             let (client, live, changes) = ttp::ops::cloudflare_plan(cfg, &connector).await?;
-            let changes = ttp::ops::only_hosts(changes, &host);
+            let changes =
+                if tunnel_only { ttp::ops::only_tunnel(changes) } else { ttp::ops::only_hosts(changes, &host) };
             print_changes(&changes);
             if changes.is_empty() {
                 return Ok(());

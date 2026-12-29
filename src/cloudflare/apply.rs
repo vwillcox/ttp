@@ -108,10 +108,22 @@ pub async fn apply(client: &Client, cfg: &Config, account_id: &str, changes: &[C
 
 pub async fn apply_with_rollback_dir(
     client: &Client,
+    cfg: &Config,
+    account_id: &str,
+    changes: &[Change],
+    rollback_dir: &Path,
+) -> Result<Vec<String>> {
+    apply_with(client, cfg, account_id, changes, rollback_dir, &|_| {}).await
+}
+
+/// Like [`apply`], calling `on_step` with each line as soon as that step is done.
+pub async fn apply_with(
+    client: &Client,
     _cfg: &Config,
     account_id: &str,
     changes: &[Change],
     rollback_dir: &Path,
+    on_step: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Vec<String>> {
     let mut ordered: Vec<&Change> = changes.iter().collect();
     ordered.sort_by_key(|c| c.stage());
@@ -119,7 +131,10 @@ pub async fn apply_with_rollback_dir(
     let mut tunnels: HashMap<String, Tunnel> = HashMap::new();
     for change in ordered {
         match step(client, account_id, change, &mut tunnels, rollback_dir).await {
-            Ok(line) => done.push(line),
+            Ok(line) => {
+                on_step(&line);
+                done.push(line);
+            }
             Err(e) => {
                 let applied = if done.is_empty() { "nothing".to_owned() } else { done.join("\n  ") };
                 return Err(e.context(format!("failed at: {change}\nalready applied:\n  {applied}")));
@@ -202,7 +217,28 @@ async fn step(
             };
             Ok(format!("{host} → {} (rollback: {})", new.content, saved.display()))
         }
+        Change::DeleteCname { zone_id, host, tunnel, record } => {
+            let saved = write_rollback(
+                rollback_dir,
+                &RollbackFile {
+                    version: 1,
+                    created: now(),
+                    zone_id: zone_id.clone(),
+                    host: host.clone(),
+                    tunnel: tunnel.clone(),
+                    tunnel_cname: record.content.clone(),
+                    // Rolling back puts the CNAME itself back.
+                    old_records: vec![record.clone()],
+                },
+            )?;
+            client.delete_dns_record(zone_id, &record.id).await.with_context(|| format!("deleting {record}"))?;
+            Ok(format!("deleted {host} CNAME → {} (rollback: {})", record.content, saved.display()))
+        }
     }
+}
+
+fn same_record(a: &DnsRecord, b: &DnsRecord) -> bool {
+    a.record_type == b.record_type && a.content == b.content && a.proxied == b.proxied
 }
 
 /// Undo a DNS cutover: remove the tunnel CNAME and make sure every saved
@@ -211,14 +247,18 @@ pub async fn rollback(client: &Client, path: &Path) -> Result<Vec<String>> {
     let file = read_rollback(path)?;
     let current = client.dns_records(&file.zone_id, &file.host).await?;
     let mut done = Vec::new();
+    let mut removed = Vec::new();
     for r in current.iter().filter(|r| r.record_type == "CNAME" && r.content == file.tunnel_cname) {
+        // The file of a deleted CNAME lists that CNAME itself: keep it.
+        if file.old_records.iter().any(|o| same_record(o, r)) {
+            continue;
+        }
         client.delete_dns_record(&file.zone_id, &r.id).await?;
+        removed.push(r.id.clone());
         done.push(format!("removed {} {r}", file.host));
     }
     for old in &file.old_records {
-        let present = current
-            .iter()
-            .any(|r| r.record_type == old.record_type && r.content == old.content && r.proxied == old.proxied);
+        let present = current.iter().filter(|r| !removed.contains(&r.id)).any(|r| same_record(r, old));
         if !present {
             client.create_dns_record(&file.zone_id, &old.to_new()).await.with_context(|| format!("restoring {old}"))?;
             done.push(format!("restored {} {old}", file.host));

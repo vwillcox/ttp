@@ -149,17 +149,17 @@ pub enum PlanKind {
 pub struct PlanLine {
     pub kind: PlanKind,
     pub text: String,
+    /// The hostname a DNS or Access change is about (None: tunnel-wide).
+    pub host: Option<String>,
 }
 
 pub fn plan_line(c: &Change) -> PlanLine {
     let kind = match c {
         Change::CreateTunnel { .. } | Change::CreateAccessApp { .. } | Change::CreateCname { .. } => PlanKind::Add,
-        Change::SetIngress { .. } | Change::UpdateAccessApp { .. } | Change::ReplaceWithCname { .. } => {
-            PlanKind::Change
-        }
-        Change::RemoveAccessApp { .. } => PlanKind::Remove,
+        Change::RemoveAccessApp { .. } | Change::DeleteCname { .. } => PlanKind::Remove,
+        _ => PlanKind::Change,
     };
-    PlanLine { kind, text: c.to_string() }
+    PlanLine { kind, text: c.to_string(), host: crate::ops::change_host(c).map(str::to_owned) }
 }
 
 pub struct AccessAppView {

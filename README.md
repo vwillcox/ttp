@@ -15,10 +15,12 @@ to replace Nginx Proxy Manager. It is one Rust binary that:
   exchange **X25519MLKEM768**, picks certificates by SNI only, and verifies
   every upstream TLS connection;
 - keeps API tokens in the **OS keychain**, never in config files;
-- shows everything on a **read-only web dashboard** bound to loopback.
+- has a **web UI** for adding, moving and removing sites. It signs you in
+  with passkeys, and can be published on its own hostname behind
+  Cloudflare Access.
 
-> Status: early but in daily use. The CLI is complete for Cloudflare. The
-> dashboard is read-only for now. See [Limitations and roadmap](#limitations-and-roadmap).
+> Status: early but in daily use. The CLI and the web UI are complete for
+> Cloudflare. See [Limitations and roadmap](#limitations-and-roadmap).
 
 ## How it works
 
@@ -29,7 +31,7 @@ browser ──TLS (PQ)──▶ Cloudflare edge ──tunnel, QUIC (PQ, strict)�
 
 - **The hub** is the machine running `ttp serve`. It runs the proxy, a
   supervised cloudflared for the hub's tunnel, certificate renewal and the
-  dashboard. Apps on the hub are reached over loopback.
+  web UI. Apps on the hub are reached over loopback.
 - **Connectors** are other machines, such as a NAS or a Raspberry Pi. They
   run only cloudflared, from a bundle that ttp generates. Their tunnel goes
   straight to the local app, and Cloudflare's edge certificate covers those
@@ -74,9 +76,25 @@ no post-quantum certificates yet. What ttp protects against is
 - **Rollback before change.** Before any DNS record is replaced, the old
   record is written to a rollback file (0600).
   `ttp cloudflare rollback <file>` restores it.
-- **Dashboard.** It is loopback-only unless you explicitly allow otherwise,
-  and checks the `Host` header against DNS rebinding. Responses carry a
-  strict CSP, and it accepts GET and HEAD only.
+- **Web UI.** It listens on loopback only, unless you set
+  `ui.allow_non_loopback`. To reach it from elsewhere, publish it on its own
+  hostname behind Cloudflare Access (see [Web UI](#web-ui)). Its protections:
+  - It answers only to its own `localhost` and `127.0.0.1` port and to
+    `ui.public_host`, which blocks DNS rebinding.
+  - On the public hostname it checks the Cloudflare Access token itself on
+    every request: RS256 signature, issuer, audience and expiry.
+  - Sign-in is by passkey, with user verification required. There are no
+    passwords.
+  - Every change needs a passkey confirmation from the last 5 minutes, and
+    changes run one at a time.
+  - Every POST must carry the session's CSRF token and come from the UI's
+    exact origin.
+  - Cookies are `HttpOnly` and `SameSite=Strict`, with a `__Host-` prefix on
+    the public hostname.
+  - Responses carry a strict CSP, and nothing is loaded from other sites.
+  - No secret is ever shown.
+  - Every change and sign-in is written to an audit log
+    (`<data dir>/ttp/audit.jsonl`, 0600).
 
 ## Requirements
 
@@ -252,7 +270,7 @@ done: wiki.example.com → <tunnel-id>.cfargotunnel.com (rollback: ~/.local/shar
 
 ```sh
 ttp cloudflare tunnel-token    # saves the hub tunnel's token where serve looks (0600)
-ttp serve                      # proxy + cloudflared + renewal + dashboard
+ttp serve                      # proxy + cloudflared + renewal + web UI
 ```
 
 `serve` starts cloudflared when a hub site uses `exposure = "cloudflare"`. It
@@ -273,13 +291,126 @@ Terminal), once the certificates and tunnel token are in place: a
 LaunchAgent can read the login Keychain, and starts at login. Logs go to
 `~/Library/Logs/ttp/ttp.log` (macOS) or the journal (`journalctl --user -u ttp`).
 
-**7. Look at the dashboard.**
+**7. Open the web UI.** `serve` runs it on `127.0.0.1:7080`. Enrol a
+passkey with a one-time code; run this yourself, on the hub:
 
 ```sh
-ttp ui                         # dashboard only: http://127.0.0.1:7080/
-# on a remote hub, where serve already runs it:
-ssh -L 7080:127.0.0.1:7080 hub.example.net    # then open http://localhost:7080/
+ttp ui enroll --name laptop    # prints a code for one passkey, valid 10 minutes
+# on a remote hub, forward the port first:
+ssh -L 7080:127.0.0.1:7080 hub.example.net    # then open http://localhost:7080/enroll
 ```
+
+From then on you can add and move sites in the browser. See [Web UI](#web-ui).
+
+## Web UI
+
+The UI inside `ttp serve` covers everyday work, so you need the CLI only
+for setup: the API token, the first passkey and the service.
+
+- **Sites.** Add, edit, enable, disable and remove sites. The form checks
+  the same rules as `ttp check`. Each save keeps the previous config in
+  `<data dir>/ttp/config-history/` (the last 50) and reloads routes and
+  certificates without a restart.
+- **Certificates.** Issue or re-issue a site's certificate, with a live
+  log.
+- **Move to tunnel.** This is the canary flow, in one job:
+  1. It shows the plan first.
+  2. It issues the certificate if needed, then sets the tunnel and its
+     ingress.
+  3. It checks the site through ttp, then switches DNS, saving rollback
+     files first.
+  4. It sends tagged requests until one appears in the hub's access log,
+     and checks the visitor-side key exchange is post-quantum.
+- **Remove.** Takes the site out of the config and the tunnel's ingress,
+  and deletes its tunnel CNAMEs and Access login. Rollback files are saved
+  first.
+- **Cloudflare.** The live plan. You can apply it for every host, for
+  chosen hosts, or for the tunnel only.
+- **Rollback.** A Roll back button for every rollback file.
+- **Connectors.** Add a connector, then download its bundle as a `.tar`.
+  The bundle holds the tunnel token, so the download needs a fresh passkey
+  confirmation and is never cached.
+- **Jobs.** Long jobs stream their log live. The Activity page shows the
+  audit log.
+
+`ttp ui` on its own serves the same pages read-only, for when `serve`
+isn't running. Edits to `[server]` or `[ui]` take effect on the next
+restart, and the UI says when one is due.
+
+**If you edit the config file by hand while `serve` runs,** make `serve`
+reload it before you save anything in the UI. The UI writes the config it
+is running, so its next save would replace your edit. The replaced file is
+kept in `config-history/`. To reload:
+
+```sh
+launchctl kill SIGHUP gui/$(id -u)/local.ttp.hub    # macOS LaunchAgent
+systemctl --user kill -s HUP ttp                    # Linux user unit
+```
+
+### Passkeys
+
+There are no passwords. Each passkey is enrolled with a one-time code,
+printed by the CLI on the hub:
+
+```sh
+ttp ui enroll --name phone
+```
+
+Open `/enroll` on the address the passkey is for, enter the code, and let
+the browser create the passkey. The code is valid for 10 minutes and for one
+passkey. Five wrong tries void it.
+
+A passkey works only on the address it was made on. Enrol one for
+`localhost` and another for the public hostname, if you publish the UI.
+Sessions end after 30 minutes idle (15 on localhost), or 12 hours in all.
+
+### Publishing the UI on its own hostname
+
+To use the UI from anywhere, publish it through the hub's tunnel behind
+Cloudflare Access. ttp then checks Access's token on every request, as well
+as your passkey session. You need a Zero Trust team domain: Zero Trust →
+Settings → Team name, e.g. `example.cloudflareaccess.com`.
+
+1. Add a site for the UI:
+
+   ```toml
+   [[site]]
+   name = "ttp-ui"
+   hosts = ["ttp.example.com"]
+   upstream = "http://127.0.0.1:7080"   # must be ui.listen
+   exposure = "cloudflare"
+   access = true                         # needs cloudflare.access_emails
+   hsts = true
+   ```
+
+2. Issue its certificate and apply:
+
+   ```sh
+   ttp cert issue ttp-ui
+   ttp cloudflare apply --host ttp.example.com
+   ```
+
+   This creates the Access application, the CNAME and the ingress rule.
+3. Run `ttp cloudflare status`. It prints the Access application's `aud=`
+   tag. Add it to `[ui]`:
+
+   ```toml
+   [ui]
+   public_host = "ttp.example.com"
+   access = { team_domain = "example.cloudflareaccess.com", aud = "<aud from cloudflare status>" }
+   ```
+
+4. Restart `serve`, then run `ttp ui enroll` again. Open
+   `https://ttp.example.com/enroll`, sign in to Access with an address from
+   `cloudflare.access_emails`, and enrol a passkey for that hostname.
+
+The Access allow-list is separate from your Cloudflare account. Any address
+on it that can receive the one-time PIN works.
+
+The config refuses to load if `public_host` is set without `access`. It also
+refuses unless `public_host` is served by an enabled hub site with
+`access = true` and upstream `ui.listen`. The UI never edits `[ui]` or that
+site, so it can't cut itself off or loosen its own protection.
 
 ## Migrating from Nginx Proxy Manager
 
@@ -308,9 +439,14 @@ Then move one site at a time, starting with a **canary** that only you use:
 5. **Keep the old NPM entry** until you're happy. If anything is wrong,
    `ttp cloudflare rollback <file> --yes` puts the old record back in
    seconds.
-6. Remove the test hostname from the config. For now, delete its record by
-   rolling back its own rollback file, which restores nothing and deletes
-   the CNAME.
+6. Remove the test hostname from the config and run
+   `ttp cloudflare apply --host ttp-test.example.com`. The plan deletes the
+   test CNAME, since no site uses it any more, and saves a rollback file
+   first.
+
+In the web UI, **Move to tunnel** does steps 2 to 4 for a site in one job.
+It shows the plan first, and asks for your passkey before changing
+anything.
 
 ## Connectors
 
@@ -319,10 +455,9 @@ A connector is a machine that runs only cloudflared, with a tunnel named
 with `connector = "<name>"`, and write upstreams as that machine sees them.
 
 ```sh
-# create the tunnel and its ingress, but no DNS yet: a --host that matches
-# none of your sites filters out every DNS change
-ttp cloudflare apply --connector nas --host none.invalid
-ttp connector bundle nas --out ./nas-bundle
+# create the tunnel and its ingress, but no DNS or Access changes yet
+ttp cloudflare apply --connector nas --tunnel-only
+ttp connector bundle nas --out ./nas-bundle    # or download it from the web UI's Connectors page
 ```
 
 The bundle contains:
@@ -354,14 +489,15 @@ cloudflared reports ready on the connector, run
 
 | Command | What it does |
 |---|---|
-| `ttp serve` | Run the hub: proxy, cloudflared for the hub tunnel, renewal and dashboard |
-| `ttp ui [--listen <addr>]` | Run only the read-only dashboard (default `127.0.0.1:7080`) |
+| `ttp serve` | Run the hub: proxy, cloudflared for the hub tunnel, renewal and the web UI |
+| `ttp ui [--listen <addr>]` | Run only the web UI, read-only (default `127.0.0.1:7080`) |
+| `ttp ui enroll [--name <label>]` | Print a one-time code (valid 10 minutes) for enrolling one passkey |
 | `ttp check` | Validate config, certificates and upstream TLS settings without serving |
 | `ttp sites` | List configured sites |
 | `ttp cert issue <site> [--staging]` | Issue or re-issue a site's certificate now (DNS-01) |
 | `ttp cloudflare status` | Account, zones, tunnels and ttp's Access apps (read-only) |
 | `ttp cloudflare plan [--connector <name>]` | What `apply` would change; default connector `hub` (read-only) |
-| `ttp cloudflare apply [--connector <name>] [--host <host>]... [--yes]` | Make the planned changes; DNS replacements saved for rollback first |
+| `ttp cloudflare apply [--connector <name>] [--host <host>]... [--tunnel-only] [--yes]` | Make the planned changes; DNS replacements and deletions saved for rollback first. `--tunnel-only`: tunnel and ingress only, no DNS or Access |
 | `ttp cloudflare rollback <file> [--yes]` | Put back the DNS records saved in a rollback file |
 | `ttp cloudflare tunnel-token [--connector <name>] [--out <file>]` | Save a tunnel's run token to a 0600 file (default: where `serve` looks) |
 | `ttp connector bundle <name> --out <dir>` | Write the Docker / systemd bundle for a connector machine |
@@ -395,19 +531,22 @@ mkdir -p ~/.claude/skills && cp -r skills/ttp ~/.claude/skills/ttp
 
 ## Limitations and roadmap
 
-- **The dashboard is read-only.** Adding and changing sites from the browser
-  will come with login (passkeys), CSRF protection and an audit log.
 - **The Mythic Beasts DNS provider isn't built yet.** The `mythic-beasts`
   secret name is reserved for it. Today only Cloudflare zones can get
   certificates and tunnel records.
-- **`cloudflare plan` doesn't delete records for removed hosts.** If you
-  remove a hostname from the config, its tunnel CNAME stays until you
-  delete it (see step 6 of the migration).
 - **`exposure = "vps"` isn't built yet.** That's for sites that must not
   pass through Cloudflare, e.g. large video streams that Cloudflare's
   terms restrict.
-- **The config isn't reloaded live.** Restart `serve` after editing it.
-  Renewed certificates *are* swapped in without a restart.
+- **Some settings need a restart.** Site changes take effect live: those
+  made in the web UI, and those made in the file once `serve` gets a
+  SIGHUP. Changes to
+  `[server]` (listen addresses, TLS policy, trusted proxies) and `[ui]`
+  take effect on the next restart. Renewed certificates are swapped in
+  without one.
+- **One user.** The UI has no roles. Everyone with an enrolled passkey can
+  change everything.
+- **LAN split DNS isn't managed yet.** For `exposure = "lan"` sites, you
+  point the names at the hub in your own resolver.
 
 See [DESIGN.md](DESIGN.md) for the design and the reasoning behind it.
 
