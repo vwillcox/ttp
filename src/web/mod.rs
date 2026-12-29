@@ -29,6 +29,7 @@ pub mod hub_backend;
 mod limit;
 mod login;
 pub mod pages;
+mod redirects;
 pub mod store;
 mod tar;
 pub mod view;
@@ -307,6 +308,12 @@ pub fn router(state: AppState) -> Router {
         .route("/sites/{name}/verify", post(handlers::verify_site))
         .route("/sites/{name}/move", get(handlers::move_page).post(handlers::move_site))
         .route("/sites/{name}/remove", get(handlers::remove_page).post(handlers::remove_site))
+        .route("/sites/{name}/redirects", get(handlers::redirects_page).post(handlers::add_rule))
+        .route("/sites/{name}/redirects/settings", post(handlers::redirect_settings))
+        .route("/sites/{name}/redirects/{n}", post(handlers::update_rule))
+        .route("/sites/{name}/redirects/{n}/edit", get(handlers::edit_rule_page))
+        .route("/sites/{name}/redirects/{n}/move", post(handlers::move_rule))
+        .route("/sites/{name}/redirects/{n}/delete", get(handlers::delete_rule_page).post(handlers::delete_rule))
         .route("/connectors", get(handlers::connectors_page).post(handlers::add_connector))
         .route("/connectors/{name}/bundle", post(handlers::connector_bundle))
         .route("/jobs", get(handlers::jobs_page))

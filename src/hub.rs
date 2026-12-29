@@ -191,31 +191,47 @@ impl Hub {
         what: &str,
         f: impl FnOnce(&mut Config) -> Result<()> + Send,
     ) -> Result<Arc<Config>> {
-        let new = {
+        let (outcome, reloaded) = {
             let _edit = self.edit.lock().await;
-            let mut new = match self.changed_on_disk() {
+            let (mut new, reloaded) = match self.changed_on_disk() {
                 Some(_) => {
                     warn!(path = %self.config_path.display(), "the config file was edited by hand; reloading it before this change");
-                    Config::load(&self.config_path)
-                        .context("the config file was edited by hand and doesn't load; fix it first")?
+                    let disk = Config::load(&self.config_path)
+                        .context("the config file was edited by hand and doesn't load; fix it first")?;
+                    // Apply the hand edit now, as a reload would: if `f` then
+                    // refuses the change (say, because the page it came from
+                    // was drawn from the old config), the next page is drawn
+                    // from what's in the file instead of failing the same way.
+                    let prepared = prepare(&disk)?;
+                    self.remember_disk();
+                    let disk = Arc::new(disk);
+                    self.install(disk.clone(), prepared);
+                    ((*disk).clone(), true)
                 }
-                None => (*self.cfg.load_full()).clone(),
+                None => ((*self.cfg.load_full()).clone(), false),
             };
-            f(&mut new)?;
-            new.normalize();
-            new.validate()?;
-            let prepared = prepare(&new)?;
-            self.save_with_history(&new)?;
-            self.remember_disk();
-            let new = Arc::new(new);
-            self.install(new.clone(), prepared);
-            new
+            let outcome = (move || -> Result<Arc<Config>> {
+                f(&mut new)?;
+                new.normalize();
+                new.validate()?;
+                let prepared = prepare(&new)?;
+                self.save_with_history(&new)?;
+                self.remember_disk();
+                let new = Arc::new(new);
+                self.install(new.clone(), prepared);
+                Ok(new)
+            })();
+            (outcome, reloaded)
         };
-        info!(target: "ttp::audit", actor, what, path = %self.config_path.display(), "config changed");
-        if let Err(e) = self.ensure_tunnel().await {
+        if outcome.is_ok() {
+            info!(target: "ttp::audit", actor, what, path = %self.config_path.display(), "config changed");
+        }
+        if (outcome.is_ok() || reloaded)
+            && let Err(e) = self.ensure_tunnel().await
+        {
             warn!(error = %format!("{e:#}"), "the hub tunnel isn't running");
         }
-        Ok(new)
+        outcome
     }
 
     /// Read the config file again (after a hand edit) and apply it.
@@ -510,6 +526,24 @@ mod tests {
         assert_eq!(names, ["app", "hand", "wiki"]);
         let on_disk = Config::load(hub.config_path()).unwrap();
         assert_eq!(on_disk.sites.len(), 3, "the hand edit survives on disk");
+    }
+
+    #[tokio::test]
+    async fn a_hand_edit_is_applied_even_when_the_next_edit_is_refused() {
+        let (_dir, hub) = setup();
+        let mut by_hand = Config::load(hub.config_path()).unwrap();
+        by_hand.sites.push(site("hand", "hand.example.com", "http://127.0.0.1:3002"));
+        by_hand.save(hub.config_path()).unwrap();
+        let err = hub.update_config("tester", "drawn from the old config", |_| anyhow::bail!("stale page")).await;
+        assert!(err.is_err());
+        let names: Vec<_> = hub.config().sites.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, ["app", "hand"], "the running config now matches the file, so a fresh page can succeed");
+        hub.update_config("tester", "from a fresh page", |c| {
+            assert!(c.sites.iter().any(|s| s.name == "hand"));
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

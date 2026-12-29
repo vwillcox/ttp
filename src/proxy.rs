@@ -34,6 +34,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::config::{self, Config, Site};
+use crate::redirect::Redirector;
 use crate::tls;
 
 pub type Body = UnsyncBoxBody<Bytes, hyper::Error>;
@@ -61,15 +62,25 @@ const HOP_BY_HOP: [&str; 9] = [
 /// Forwarding headers ttp always sets itself, so clients can't forge them.
 const FORWARDING: [&str; 5] = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"];
 
-/// One site's upstream, ready to forward to.
+/// One site, ready to serve: forwarded to its upstream, or answered with
+/// redirects.
 pub struct Route {
     pub site: String,
+    target: Target,
+    force_https: bool,
+    hsts: Option<HeaderValue>,
+}
+
+enum Target {
+    Upstream(Box<Upstream>),
+    Redirect(Redirector),
+}
+
+struct Upstream {
     scheme: Scheme,
     authority: Authority,
     client: UpstreamClient,
     websockets: bool,
-    force_https: bool,
-    hsts: Option<HeaderValue>,
 }
 
 #[derive(Default)]
@@ -102,6 +113,21 @@ impl RouteTable {
 }
 
 fn build_route(site: &Site, provider: Arc<CryptoProvider>) -> Result<Route> {
+    let target = match &site.redirect {
+        Some(r) => Target::Redirect(Redirector::new(r)?),
+        None => Target::Upstream(Box::new(build_upstream(site, provider)?)),
+    };
+    let hsts = site.hsts.then(|| {
+        if site.hsts_subdomains {
+            HeaderValue::from_static("max-age=63072000; includeSubDomains")
+        } else {
+            HeaderValue::from_static(HSTS_MAX_AGE)
+        }
+    });
+    Ok(Route { site: site.name.clone(), target, force_https: site.force_https, hsts })
+}
+
+fn build_upstream(site: &Site, provider: Arc<CryptoProvider>) -> Result<Upstream> {
     let parts = config::parse_upstream(&site.upstream)?.into_parts();
     let (scheme, authority) = (parts.scheme.unwrap(), parts.authority.unwrap());
 
@@ -122,23 +148,7 @@ fn build_route(site: &Site, provider: Arc<CryptoProvider>) -> Result<Route> {
     };
     let connector = builder.enable_http1().wrap_connector(http);
     let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).build(connector);
-
-    let hsts = site.hsts.then(|| {
-        if site.hsts_subdomains {
-            HeaderValue::from_static("max-age=63072000; includeSubDomains")
-        } else {
-            HeaderValue::from_static(HSTS_MAX_AGE)
-        }
-    });
-    Ok(Route {
-        site: site.name.clone(),
-        scheme,
-        authority,
-        client,
-        websockets: site.websockets,
-        force_https: site.force_https,
-        hsts,
-    })
+    Ok(Upstream { scheme, authority, client, websockets: site.websockets })
 }
 
 pub struct Proxy {
@@ -284,6 +294,37 @@ impl Proxy {
         });
     }
 
+    /// A redirect site's answer: the first matching rule's target, the
+    /// default, or a 404.
+    fn answer_redirect<B>(
+        &self,
+        route: &Route,
+        redirector: &Redirector,
+        host: &str,
+        client_ip: IpAddr,
+        req: &Request<B>,
+    ) -> Response<Body> {
+        let mut resp = match redirector.target(req.uri().path(), req.uri().query()) {
+            Some((status, to)) => match HeaderValue::from_str(&to) {
+                Ok(location) => {
+                    let mut resp = plain(status, "moved");
+                    resp.headers_mut().insert(header::LOCATION, location);
+                    resp
+                }
+                Err(_) => plain(StatusCode::BAD_REQUEST, "invalid redirect target"),
+            },
+            None => plain(StatusCode::NOT_FOUND, "not found"),
+        };
+        if let Some(hsts) = &route.hsts {
+            resp.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, hsts.clone());
+        }
+        let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let (method, status) = (req.method(), resp.status());
+        info!(target: "ttp::access", site = %route.site, %client_ip, %method, %path, status = status.as_u16());
+        self.tap(route, host, client_ip, method, path, status);
+        resp
+    }
+
     /// Swap in a new route table; connections already open keep the old one.
     pub fn replace_routes(&self, routes: RouteTable) {
         self.routes.store(Arc::new(routes));
@@ -369,7 +410,11 @@ impl Proxy {
             }
         }
 
-        let upgrade = route.websockets && req.version() == Version::HTTP_11 && is_upgrade(req.headers());
+        let upstream = match &route.target {
+            Target::Upstream(u) => u,
+            Target::Redirect(r) => return Ok(self.answer_redirect(&route, r, &host, client_ip, &req)),
+        };
+        let upgrade = upstream.websockets && req.version() == Version::HTTP_11 && is_upgrade(req.headers());
         let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
         let method = req.method().clone();
         let path = req.uri().path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".into());
@@ -397,8 +442,8 @@ impl Proxy {
             parts.headers.insert(header::UPGRADE, proto);
         }
         parts.uri = match Uri::builder()
-            .scheme(route.scheme.clone())
-            .authority(route.authority.clone())
+            .scheme(upstream.scheme.clone())
+            .authority(upstream.authority.clone())
             .path_and_query(path.as_str())
             .build()
         {
@@ -407,7 +452,7 @@ impl Proxy {
         };
         parts.version = Version::HTTP_11;
 
-        let mut resp = match route.client.request(Request::from_parts(parts, body)).await {
+        let mut resp = match upstream.client.request(Request::from_parts(parts, body)).await {
             Ok(resp) => resp,
             Err(e) => {
                 warn!(site = %route.site, error = %error_chain(&e), "upstream request failed");

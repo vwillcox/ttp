@@ -15,10 +15,11 @@ use serde::Deserialize;
 
 use super::audit::Entry;
 use super::backend::{self, Action, Backend, ConfigEdit, Gate, JobEvent, JobState};
-use super::forms::{self, SiteForm};
+use super::forms::{self, Conflict, SiteForm};
 use super::pages::{self, Chrome};
+use super::redirects::{self, Change, FormCtx, RuleForm, SettingsForm};
 use super::{AppState, CACHE_TTL, Ctx, html, store, tar, view};
-use crate::config::{Config, Connector};
+use crate::config::{self, Config, Connector, Site};
 
 pub fn chrome(s: &AppState, ctx: &Ctx) -> Chrome {
     Chrome {
@@ -329,6 +330,10 @@ async fn save_site(s: AppState, ctx: Ctx, body: Bytes, original: Option<String>)
     form.original = original.clone();
     if let Some(o) = &original {
         form.name = o.clone();
+    } else {
+        // Sites added here proxy to an upstream; redirect sites are made in
+        // the config file.
+        form.redirect = false;
     }
     let cfg = s.config();
     let stored = original.as_ref().and_then(|o| cfg.sites.iter().find(|x| &x.name == o));
@@ -343,17 +348,32 @@ async fn save_site(s: AppState, ctx: Ctx, body: Bytes, original: Option<String>)
         )
             .into_response()
     };
+    // The site changed kind since the form was drawn: its fields no longer fit.
+    let conflict = |e: &Conflict| {
+        let page = pages::message_link(
+            &c,
+            "The site changed",
+            &e.0,
+            &format!("/sites/{}/edit", forms::urlencode(&form.name)),
+            "Open the form again",
+        );
+        (StatusCode::CONFLICT, Html(page.into_string())).into_response()
+    };
     let site = match form.to_site(enabled) {
         Ok(site) => site,
         Err(e) => return fail(e),
     };
-    if let Err(e) = forms::apply_site(&cfg, original.as_deref(), site.clone()) {
-        return fail(format!("{e:#}"));
+    let redirect = form.redirect;
+    if let Err(e) = forms::apply_site(&cfg, original.as_deref(), site.clone(), redirect) {
+        return match e.downcast_ref::<Conflict>() {
+            Some(c) => conflict(c),
+            None => fail(format!("{e:#}")),
+        };
     }
     let what = if original.is_some() { "site.update" } else { "site.add" };
     let name = site.name.clone();
     let orig = original.clone();
-    let edit = guarded(move |c: &mut Config| forms::put_site(c, orig.as_deref(), site));
+    let edit = guarded(move |c: &mut Config| forms::put_site(c, orig.as_deref(), site, redirect));
     match edit_config(&s, &ctx, &b, what, &name, edit).await {
         Ok(_) => {
             audit(&s, &ctx, what, &name, "ok", None);
@@ -363,7 +383,10 @@ async fn save_site(s: AppState, ctx: Ctx, body: Bytes, original: Option<String>)
         Err(EditError::Busy(r)) => r,
         Err(EditError::Failed(e)) => {
             audit(&s, &ctx, what, &name, &format!("refused: {e:#}"), None);
-            fail(format!("{e:#}"))
+            match e.downcast_ref::<Conflict>() {
+                Some(c) => conflict(c),
+                None => fail(format!("{e:#}")),
+            }
         }
     }
 }
@@ -498,6 +521,313 @@ pub async fn remove_site(
         return r;
     }
     start(&s, &ctx, Action::RemoveSite { site: name }).await
+}
+
+// ----------------------------------------------------------------- redirects
+
+#[derive(Deserialize)]
+pub struct TestQuery {
+    #[serde(default)]
+    test: Option<String>,
+}
+
+/// The redirect site `name` and its rules, or a 404 page.
+fn find_redirect_site<'a>(
+    s: &AppState,
+    ctx: &Ctx,
+    cfg: &'a Config,
+    name: &str,
+) -> Result<(&'a Site, &'a config::Redirect), Box<Response>> {
+    cfg.sites.iter().find(|x| x.name == name).and_then(|x| x.redirect.as_ref().map(|r| (x, r))).ok_or_else(|| {
+        Box::new(message(
+            s,
+            ctx,
+            StatusCode::NOT_FOUND,
+            "No such redirect site",
+            &format!("There is no redirect site named {name:?}."),
+        ))
+    })
+}
+
+fn no_rule(s: &AppState, ctx: &Ctx, name: &str, n: &str) -> Response {
+    let page = pages::message_link(
+        &chrome(s, ctx),
+        "No such rule",
+        &format!("{name:?} has no rule {n}."),
+        &format!("/sites/{}/redirects", forms::urlencode(name)),
+        "Show its rules",
+    );
+    (StatusCode::NOT_FOUND, Html(page.into_string())).into_response()
+}
+
+/// Rule `n` (counted from 1), if there is one.
+fn rule_at<'a>(r: &'a config::Redirect, n: &str) -> Option<(usize, &'a config::RedirectRule)> {
+    let n: usize = n.parse().ok()?;
+    Some((n, r.rules.get(n.checked_sub(1)?)?))
+}
+
+/// A change refused because the rules (or the site) changed since the page
+/// was drawn.
+fn rules_conflict(s: &AppState, ctx: &Ctx, name: &str, text: &str) -> Response {
+    let page = pages::message_link(
+        &chrome(s, ctx),
+        "The rules changed",
+        text,
+        &format!("/sites/{}/redirects", forms::urlencode(name)),
+        "Open the rules again",
+    );
+    (StatusCode::CONFLICT, Html(page.into_string())).into_response()
+}
+
+/// A redirect site's rules, with a URL tester. Shown in the read-only UI
+/// too, without the forms.
+pub async fn redirects_page(
+    State(s): State<AppState>,
+    Extension(ctx): Extension<Ctx>,
+    Path(name): Path<String>,
+    Query(q): Query<TestQuery>,
+) -> Response {
+    let cfg = s.config();
+    let (site, r) = match find_redirect_site(&s, &ctx, &cfg, &name) {
+        Ok(found) => found,
+        Err(resp) => return *resp,
+    };
+    let tested = q.test.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| redirects::test(r, &site.hosts, t));
+    html(pages::redirects(&chrome(&s, &ctx), site, r, &redirects::fingerprint(r), tested.as_ref()))
+}
+
+pub async fn edit_rule_page(
+    State(s): State<AppState>,
+    Extension(ctx): Extension<Ctx>,
+    Path((name, n)): Path<(String, String)>,
+) -> Response {
+    if !s.writable() {
+        return read_only(&s, &ctx);
+    }
+    if let Some(r) = ui_site_refusal(&s, &ctx, &name) {
+        return r;
+    }
+    let cfg = s.config();
+    let (site, r) = match find_redirect_site(&s, &ctx, &cfg, &name) {
+        Ok(found) => found,
+        Err(resp) => return *resp,
+    };
+    let Some((n, rule)) = rule_at(r, &n) else { return no_rule(&s, &ctx, &name, &n) };
+    let c = chrome(&s, &ctx);
+    let fp = redirects::fingerprint(r);
+    let cx = FormCtx { site: &site.name, fp: &fp, csrf: c.csrf(), status: r.status, count: r.rules.len() };
+    let form = redirects::rule_form(&cx, &RuleForm::from_rule(rule), Some(n), true);
+    html(pages::redirect_form(&c, site, &format!("Edit rule {n} of {name}"), None, &form))
+}
+
+pub async fn delete_rule_page(
+    State(s): State<AppState>,
+    Extension(ctx): Extension<Ctx>,
+    Path((name, n)): Path<(String, String)>,
+) -> Response {
+    if !s.writable() {
+        return read_only(&s, &ctx);
+    }
+    if let Some(r) = ui_site_refusal(&s, &ctx, &name) {
+        return r;
+    }
+    let cfg = s.config();
+    let (site, r) = match find_redirect_site(&s, &ctx, &cfg, &name) {
+        Ok(found) => found,
+        Err(resp) => return *resp,
+    };
+    let Some((n, rule)) = rule_at(r, &n) else { return no_rule(&s, &ctx, &name, &n) };
+    html(pages::delete_rule(&chrome(&s, &ctx), site, n, rule, &redirects::fingerprint(r), None))
+}
+
+pub async fn add_rule(
+    State(s): State<AppState>,
+    Extension(ctx): Extension<Ctx>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Response {
+    change_rules(s, ctx, name, body, |p| {
+        let form = RuleForm::parse(p);
+        (form.change(None), Redraw::Rule(form, None))
+    })
+    .await
+}
+
+pub async fn update_rule(
+    State(s): State<AppState>,
+    Extension(ctx): Extension<Ctx>,
+    Path((name, n)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let n = n.parse().unwrap_or(0);
+    change_rules(s, ctx, name, body, |p| {
+        let form = RuleForm::parse(p);
+        (form.change(Some(n)), Redraw::Rule(form, Some(n)))
+    })
+    .await
+}
+
+/// Move a rule up or down one place. The form says which (`dir=up|down`).
+pub async fn move_rule(
+    State(s): State<AppState>,
+    Extension(ctx): Extension<Ctx>,
+    Path((name, n)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let n = n.parse().unwrap_or(0);
+    change_rules(s, ctx, name, body, |p| {
+        let change = match forms::field(p, "dir") {
+            "up" => Ok(Change::Move { n, up: true }),
+            "down" => Ok(Change::Move { n, up: false }),
+            _ => Err("say whether to move it up or down".to_owned()),
+        };
+        (change, Redraw::Message)
+    })
+    .await
+}
+
+pub async fn delete_rule(
+    State(s): State<AppState>,
+    Extension(ctx): Extension<Ctx>,
+    Path((name, n)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let n = n.parse().unwrap_or(0);
+    change_rules(s, ctx, name, body, |_| (Ok(Change::Delete { n }), Redraw::Delete(n))).await
+}
+
+/// The default target and the site's status.
+pub async fn redirect_settings(
+    State(s): State<AppState>,
+    Extension(ctx): Extension<Ctx>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Response {
+    change_rules(s, ctx, name, body, |p| {
+        let form = SettingsForm::parse(p);
+        (form.change(), Redraw::Settings(form))
+    })
+    .await
+}
+
+/// What to draw again, with the error and what was posted, when a change to
+/// the rules isn't saved.
+enum Redraw {
+    /// The add form (`None`) or the edit form for a rule.
+    Rule(RuleForm, Option<usize>),
+    Settings(SettingsForm),
+    /// The confirmation page for deleting a rule.
+    Delete(usize),
+    Message,
+}
+
+/// The 422 page for a change that didn't validate. `fp` is the posted
+/// fingerprint, so a corrected form is still checked against the page the
+/// change was started from.
+fn redraw(s: &AppState, ctx: &Ctx, site: &Site, r: &config::Redirect, fp: &str, what: Redraw, err: &str) -> Response {
+    let c = chrome(s, ctx);
+    let cx = FormCtx { site: &site.name, fp, csrf: c.csrf(), status: r.status, count: r.rules.len() };
+    let name = &site.name;
+    let page = match what {
+        Redraw::Rule(form, editing) => {
+            let title = match editing {
+                Some(n) => format!("Edit rule {n} of {name}"),
+                None => format!("Add a rule to {name}"),
+            };
+            pages::redirect_form(&c, site, &title, Some(err), &redirects::rule_form(&cx, &form, editing, true))
+        }
+        Redraw::Settings(form) => pages::redirect_form(
+            &c,
+            site,
+            &format!("Redirect settings for {name}"),
+            Some(err),
+            &redirects::settings_form(&cx, &form, true),
+        ),
+        Redraw::Delete(n) => match n.checked_sub(1).and_then(|i| r.rules.get(i)) {
+            Some(rule) => pages::delete_rule(&c, site, n, rule, fp, Some(err)),
+            None => pages::message(&c, "Not changed", err),
+        },
+        Redraw::Message => pages::message(&c, "Not changed", err),
+    };
+    (StatusCode::UNPROCESSABLE_ENTITY, Html(page.into_string())).into_response()
+}
+
+/// Every change to a redirect site's rules, with the same checks and save
+/// path as the site form: a writable UI, the CSRF token (checked by the
+/// guard), a recent passkey confirmation, never the UI's own site, the
+/// config's own validation, the hub's update with history, and an audit
+/// line. The form's fingerprint must match the rules the change is applied
+/// to, so a page drawn before another change can't act on the wrong rule.
+/// `parse` turns the posted form into the change, and says what to draw
+/// again if it isn't saved.
+async fn change_rules(
+    s: AppState,
+    ctx: Ctx,
+    name: String,
+    body: Bytes,
+    parse: impl FnOnce(&[(String, String)]) -> (Result<Change, String>, Redraw),
+) -> Response {
+    let b = match backend(&s, &ctx) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    if let Some(r) = ui_site_refusal(&s, &ctx, &name) {
+        return r;
+    }
+    if let Some(r) = step_up_needed(&s, &ctx) {
+        return r;
+    }
+    let p = forms::pairs(&body);
+    let fp = forms::field(&p, "fp").to_owned();
+    let (change, what) = parse(&p);
+    let cfg = s.config();
+    let (site, r) = match find_redirect_site(&s, &ctx, &cfg, &name) {
+        Ok(found) => found,
+        Err(resp) => return *resp,
+    };
+    if redirects::fingerprint(r) != fp {
+        return rules_conflict(&s, &ctx, &name, redirects::STALE);
+    }
+    let change = match change {
+        Ok(change) => change,
+        Err(e) => return redraw(&s, &ctx, site, r, &fp, what, &e),
+    };
+    if let Some(n) = change.rule()
+        && !(1..=r.rules.len()).contains(&n)
+    {
+        return no_rule(&s, &ctx, &name, &n.to_string());
+    }
+    // Validate on a copy first, so the form can show the error.
+    let mut next = (*cfg).clone();
+    let shown = match redirects::edit(&mut next, &name, &fp, change.clone()).and_then(|shown| {
+        next.validate()?;
+        Ok(shown)
+    }) {
+        Ok(shown) => shown,
+        Err(e) => return redraw(&s, &ctx, site, r, &fp, what, &format!("{e:#}")),
+    };
+    let (action, target) = (change.action(), change.target(&name));
+    let (n, f) = (name.clone(), fp.clone());
+    let edit = guarded(move |c: &mut Config| redirects::edit(c, &n, &f, change).map(|_| ()));
+    match edit_config(&s, &ctx, &b, action, &target, edit).await {
+        Ok(_) => {
+            audit(&s, &ctx, action, &target, "ok", None);
+            let base = format!("/sites/{}/redirects", forms::urlencode(&name));
+            Redirect::to(&match shown {
+                Some(n) => format!("{base}#rule-{n}"),
+                None => base,
+            })
+            .into_response()
+        }
+        Err(EditError::Busy(r)) => r,
+        Err(EditError::Failed(e)) => {
+            audit(&s, &ctx, action, &target, &format!("refused: {e:#}"), None);
+            match e.downcast_ref::<Conflict>() {
+                Some(c) => rules_conflict(&s, &ctx, &name, &c.0),
+                None => redraw(&s, &ctx, site, r, &fp, what, &format!("{e:#}")),
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------- cloudflare, rollback

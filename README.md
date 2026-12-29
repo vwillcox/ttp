@@ -214,6 +214,8 @@ Site options:
   connector site in the web UI turns them off, which clears the warning.
 - `access` (needs `cloudflare.access_emails`).
 - `notes`, a list of free text.
+- `[site.redirect]`, which makes the site answer with redirects instead of
+  proxying. See [Redirect sites](#redirect-sites).
 
 An HTTPS upstream with a private CA and a client certificate, and a site
 that uses certificate files you manage yourself:
@@ -322,6 +324,14 @@ for setup: the API token, the first passkey and the service.
   the same rules as `ttp check`. Each save keeps the previous config in
   `<data dir>/ttp/config-history/` (the last 50) and reloads routes and
   certificates without a restart.
+- **Redirects.** A [redirect site](#redirect-sites)'s **Edit rules** button
+  opens its Redirects page. It lists every rule with its note, and its
+  tester says which rule a URL matches and where it goes. In `serve` you
+  can add, edit, move and delete rules there, and change the default
+  target and status. Each change is checked and saved like any other edit.
+  A change from a page that is out of date is refused, because rule numbers
+  may have moved: the rules changed in another tab or in the file since it
+  was opened.
 - **Certificates.** Issue or re-issue a site's certificate, with a live
   log.
 - **Move to tunnel.** This is the canary flow, in one job:
@@ -482,6 +492,83 @@ Both run cloudflared with `--post-quantum --protocol quic`. **The bundle
 contains the tunnel token:** copy it over SSH and keep it private. Once
 cloudflared reports ready on the connector, run
 `ttp cloudflare apply --connector nas` to switch DNS.
+
+## Redirect sites
+
+A site can answer every request with a redirect instead of proxying. Use
+one to keep an old site's URLs working after you delete it, in place of its
+`.htaccess` rewrite map. This one sends an old WordPress blog's permalinks
+to a new blog:
+
+```toml
+[[site]]
+name = "old-blog"
+hosts = ["example.org", "www.example.org"]
+exposure = "cloudflare"                  # no upstream; the connector stays "hub"
+
+[site.redirect]
+default = "https://blog.example.org/"    # where unmatched requests go; without it, 404
+status = 301                             # the default; 302, 303, 307 and 308 also work
+
+# /2019/05/17/hello-world/, and its /amp/ page, go to /post/hello-world
+[[site.redirect.rule]]
+path = '^/\d{4}/\d{2}/\d{2}/([a-z0-9-]+)(?:/.*)?$'
+to = "https://blog.example.org/post/$1"
+
+# the short link /?p=123
+[[site.redirect.rule]]
+path = '^/$'
+query = '(?:^|&)p=123(?:&|$)'
+to = "https://blog.example.org/post/hello-world"
+note = "the old short link"
+```
+
+How the rules work:
+- They are tried in order, and the first match wins.
+- `path` is a regular expression in the Rust `regex` crate's syntax. It runs
+  in linear time, so no pattern can be made to hang (no ReDoS). It is
+  matched against the raw request path, with the leading `/` and
+  percent-encoding as the client sent it. Anchor it with `^...$` unless you
+  mean a partial match. Put patterns in single quotes (TOML literal
+  strings), so backslashes stay as written.
+- `query` is optional. It must also match, against the query string without
+  the `?`. A request with no query counts as an empty one.
+- The query string is never copied to the target, like Apache's `QSD` flag.
+  `/?p=123&utm_source=x` goes to `https://blog.example.org/post/hello-world`.
+- `to` is an absolute `http://` or `https://` URL. `$1`, `${1}` and
+  `${name}` insert the path's captures, but only after the host, so the host
+  can never come from the request. `$$` is a literal `$`. `$1a` means the
+  group named `1a`; write `${1}a` instead. A reference to a group the pattern
+  doesn't have is refused when the config loads.
+- `status` can also be set per rule.
+- `note` is optional free text saying what the rule is for. The web UI shows
+  it next to the rule.
+
+Otherwise a redirect site works like any hub site. It must stay on
+connector `"hub"`, since only the hub's proxy answers redirects, and it has
+no `upstream` or `upstream_tls`. It needs its certificate
+(`ttp cert issue old-blog`); `force_https` and `hsts` apply; and
+`ttp cloudflare apply` or the web UI's **Move to tunnel** sets its tunnel
+ingress and DNS.
+
+`ttp sites` and the web UI show a summary, e.g. "redirects: 2 rules,
+otherwise https://blog.example.org/". In the web UI, the site's **Edit
+rules** button opens its Redirects page (see [Web UI](#web-ui)). There you
+can look through the rules, test a URL against them, and add, edit, move
+and delete rules. Its settings change the default target (blank for 404)
+and the status. The site's **Edit** form covers its hostnames, exposure and
+other settings. It has no upstream or connector fields, and saving it keeps
+the rules. Move to tunnel, Disable and Remove work as for any site. The UI's
+**Add site** makes proxy sites only, so make a new redirect site in the
+config file.
+
+Before switching DNS, check a few old URLs through the hub:
+
+```sh
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' \
+  --resolve www.example.org:8443:127.0.0.1 https://www.example.org:8443/2019/05/17/hello-world/amp/
+# 301 https://blog.example.org/post/hello-world
+```
 
 ## macOS notes
 

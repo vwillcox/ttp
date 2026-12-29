@@ -33,7 +33,8 @@ Status:
 - Caching. Cloudflare caches at its edge; NPM's caching option is not carried over.
 - A general WAF. Cloudflare's managed rules cover NPM's "block common exploits".
 - NPM's TCP/UDP streams, redirection hosts, 404 hosts and access lists.
-  Access lists are replaced by Cloudflare Access.
+  Access lists are replaced by Cloudflare Access. Redirection hosts aren't
+  imported, but a redirect site (see "Architecture") does their job.
 
 ## Architecture
 
@@ -75,6 +76,25 @@ browser ──TLS (PQ), end to end───────────────�
 ```
 LAN device ──TLS (PQ)──▶ ttp on a LAN address (local DNS points the name at the hub) ──▶ app
 ```
+
+A hub site normally forwards to its `upstream`. A **redirect site** has a
+`[site.redirect]` table instead, and the proxy answers every request itself,
+which replaces an old site's `.htaccess` map once the site is deleted. Rules
+are Rust `regex` patterns (linear time, so no ReDoS), tried in order against
+the raw request path and optionally the query string. The first match's `to`
+URL, with path captures expanded, goes out with the rule's or the site's
+status (301 by default); with no match, the `default` target, or 404. The
+query string is never carried over, like Apache's `QSD`. A target must be an
+absolute http(s) URL that names its host itself, with captures only after
+it, so a request can't choose where visitors are sent, and a capture group
+the pattern lacks fails at load time rather than producing a wrong URL. Only
+the hub's proxy can answer, so a redirect site must be on connector `hub`
+and has no upstream. Otherwise it is an ordinary hub site (certificate,
+`force_https`, HSTS, tunnel ingress, DNS). The web UI's Redirects page lists
+a redirect site's rules, tests URLs against them and edits them. Each form
+carries a fingerprint of the redirect section it was drawn from, and a
+change is refused with 409 if the section differs in the config the hub
+applies it to, since rule numbers shift on every add, move and delete.
 
 ### Why cloudflared stays a separate binary
 
@@ -328,6 +348,7 @@ with every site as `lan`; change each site's exposure as you move it.
 | `src/config.rs` | TOML schema and safe defaults (`exposure = "lan"`, TLS 1.3, loopback listener), `[acme]`, `[cloudflare]`, `[ui]` and `[[connector]]` sections, validation, atomic 0600 save |
 | `src/tls.rs` | Crypto provider with the pinned PQ group order, server and upstream TLS configs, certificate store and hot-swappable SNI resolver, the `pq-check` probe |
 | `src/proxy.rs` | Listener, host routing, request forwarding, WebSocket tunnelling, header policy, plain-HTTP redirect; `build()`, `start()` and `run()` |
+| `src/redirect.rs` | Redirect sites: compiles and checks `[site.redirect]` rules and picks each request's target |
 | `src/import_npm.rs` | Reads NPM's `database.sqlite` read-only (routing columns only, never credential fields) and maps proxy hosts to sites |
 | `src/secrets.rs` | Credentials in the OS keychain; a `Secret` type whose Debug output is redacted |
 | `src/dns.rs` | The `Dns01` trait every DNS provider implements for ACME challenges |

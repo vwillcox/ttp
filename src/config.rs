@@ -257,7 +257,9 @@ pub struct Site {
     pub name: String,
     /// Hostnames served. `*.example.com` matches exactly one extra label.
     pub hosts: Vec<String>,
-    /// Backend base URL: `scheme://host:port`, no path.
+    /// Backend base URL: `scheme://host:port`, no path. Empty for a
+    /// redirect site.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upstream: String,
     #[serde(default)]
     pub exposure: Exposure,
@@ -285,6 +287,9 @@ pub struct Site {
     pub cert: CertSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_tls: Option<UpstreamTls>,
+    /// Answer with redirects instead of proxying to an upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<Redirect>,
     /// Free-form notes, e.g. things the importer couldn't carry over.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -310,6 +315,17 @@ impl Site {
             .collect()
     }
 
+    /// What the site serves, for listings: its upstream, or a summary of its
+    /// redirects.
+    pub fn serves(&self) -> String {
+        let Some(r) = &self.redirect else { return self.upstream.clone() };
+        let rules = if r.rules.len() == 1 { "1 rule".to_owned() } else { format!("{} rules", r.rules.len()) };
+        match &r.default {
+            Some(d) => format!("redirects: {rules}, otherwise {d}"),
+            None => format!("redirects: {rules}, otherwise 404"),
+        }
+    }
+
     /// Proxy-only options set on a connector site, where they do nothing.
     pub fn inert_options(&self) -> Vec<&'static str> {
         if self.on_hub() { Vec::new() } else { self.proxy_only_options() }
@@ -328,6 +344,48 @@ pub enum CertSource {
     Acme,
     /// Certificate and key files managed outside ttp.
     Files { cert: PathBuf, key: PathBuf },
+}
+
+/// A redirect site's rules: tried in order against the request path, the
+/// first match wins. Requests no rule matches go to `default`, or get a 404
+/// without one. The query string is matched by `query` patterns but never
+/// copied to the target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redirect {
+    /// Where requests no rule matches go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// For the default and for rules without their own: 301 (the default),
+    /// 302, 303, 307 or 308.
+    #[serde(default = "default_redirect_status")]
+    pub status: u16,
+    #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RedirectRule>,
+}
+
+fn default_redirect_status() -> u16 {
+    301
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedirectRule {
+    /// Regular expression for the request path: leading `/`, percent-encoding
+    /// as sent. Anchor it (`^...$`) unless a partial match is meant.
+    pub path: String,
+    /// Regular expression the query string (without `?`) must also match. No
+    /// query counts as an empty one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Absolute target URL. `$1` or `${name}` put in the path's captures,
+    /// after the host; `$$` is a literal `$`.
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Free text saying what the rule is for, shown in the web UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// TLS settings for talking to an `https://` upstream.
@@ -469,14 +527,30 @@ impl Config {
                     bail!("{}: host {h:?} is already used by another site", ctx());
                 }
             }
-            let uri = parse_upstream(&site.upstream).with_context(ctx)?;
-            let https = uri.scheme_str() == Some("https");
-            if let Some(t) = &site.upstream_tls {
-                if !https {
-                    bail!("{}: upstream_tls is set but the upstream is not https", ctx());
+            if let Some(r) = &site.redirect {
+                if !site.upstream.is_empty() || site.upstream_tls.is_some() {
+                    bail!("{}: a redirect site has no upstream or upstream_tls", ctx());
                 }
-                if t.client_cert.is_some() != t.client_key.is_some() {
-                    bail!("{}: client_cert and client_key must be set together", ctx());
+                if !site.on_hub() {
+                    bail!(
+                        "{}: redirects are answered by the hub's proxy, so the site must be on connector \"hub\"",
+                        ctx()
+                    );
+                }
+                crate::redirect::Redirector::new(r).with_context(ctx)?;
+            } else {
+                if site.upstream.is_empty() {
+                    bail!("{}: no upstream (set upstream, or a [site.redirect] section)", ctx());
+                }
+                let uri = parse_upstream(&site.upstream).with_context(ctx)?;
+                let https = uri.scheme_str() == Some("https");
+                if let Some(t) = &site.upstream_tls {
+                    if !https {
+                        bail!("{}: upstream_tls is set but the upstream is not https", ctx());
+                    }
+                    if t.client_cert.is_some() != t.client_key.is_some() {
+                        bail!("{}: client_cert and client_key must be set together", ctx());
+                    }
                 }
             }
             if !connectors.contains(site.connector.as_str()) {
@@ -770,5 +844,151 @@ mod tests {
         back.validate().unwrap();
         assert_eq!(back.sites[0].cert, cfg.sites[0].cert);
         assert!(!back.sites[0].upstream_tls.as_ref().unwrap().sni);
+    }
+
+    /// An old site's hostnames, redirected to its new home.
+    const REDIRECT_SITE: &str = r#"
+        [[site]]
+        name = "old-blog"
+        hosts = ["example.com", "www.example.com"]
+        exposure = "cloudflare"
+        hsts = true
+        notes = ["was WordPress"]
+        [site.redirect]
+        default = "https://blog.example.com/"
+        [[site.redirect.rule]]
+        path = '^/(\d{4})/\d{2}/\d{2}/(?P<slug>[a-z0-9-]+)/?$'
+        to = "https://blog.example.com/post/${slug}?year=$1"
+        [[site.redirect.rule]]
+        path = "^/$"
+        query = '(?:^|&)p=42(?:&|$)'
+        to = "https://blog.example.com/post/archiving"
+        status = 302
+        note = "the old short link to the archiving post"
+    "#;
+
+    fn redirect_cfg() -> Config {
+        toml::from_str(REDIRECT_SITE).unwrap()
+    }
+
+    #[test]
+    fn a_redirect_site_parses_and_validates() {
+        let cfg = redirect_cfg();
+        cfg.validate().unwrap();
+        let s = &cfg.sites[0];
+        assert!(s.upstream.is_empty() && s.upstream_tls.is_none(), "a redirect site needs no upstream");
+        assert!(s.on_hub(), "sites default to the hub");
+        let r = s.redirect.as_ref().unwrap();
+        assert_eq!(r.default.as_deref(), Some("https://blog.example.com/"));
+        assert_eq!(r.status, 301, "the default status");
+        assert_eq!(r.rules.len(), 2);
+        assert_eq!(r.rules[0].path, r"^/(\d{4})/\d{2}/\d{2}/(?P<slug>[a-z0-9-]+)/?$");
+        assert_eq!(r.rules[0].to, "https://blog.example.com/post/${slug}?year=$1");
+        assert_eq!((r.rules[0].query.as_deref(), r.rules[0].status), (None, None));
+        assert_eq!(r.rules[1].query.as_deref(), Some("(?:^|&)p=42(?:&|$)"));
+        assert_eq!(r.rules[1].status, Some(302));
+        assert_eq!(r.rules[0].note, None);
+        assert_eq!(r.rules[1].note.as_deref(), Some("the old short link to the archiving post"));
+
+        // Unknown keys are refused, in the section and in a rule.
+        let typo = REDIRECT_SITE.replace("status = 302", "code = 302");
+        assert!(toml::from_str::<Config>(&typo).is_err(), "unknown rule key");
+        let typo = REDIRECT_SITE.replace("default = ", "fallback = ");
+        assert!(toml::from_str::<Config>(&typo).is_err(), "unknown redirect key");
+    }
+
+    #[test]
+    fn a_redirect_site_round_trips_through_toml() {
+        let mut cfg = redirect_cfg();
+        cfg.sites[0].redirect.as_mut().unwrap().status = 308;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(
+            !text.lines().any(|l| l.trim_start().starts_with("upstream")),
+            "no empty upstream (or upstream_tls) is written:\n{text}"
+        );
+        let back: Config = toml::from_str(&text).unwrap();
+        back.validate().unwrap();
+        assert!(back.sites[0].upstream.is_empty());
+        assert_eq!(back.sites[0].notes, ["was WordPress"], "a value after the redirect table is kept");
+        assert!(back.sites[0].hsts);
+        let (a, b) = (cfg.sites[0].redirect.as_ref().unwrap(), back.sites[0].redirect.as_ref().unwrap());
+        assert_eq!(b.default, a.default);
+        assert_eq!(b.status, 308);
+        assert_eq!(b.rules.len(), 2);
+        for (x, y) in a.rules.iter().zip(&b.rules) {
+            assert_eq!((&y.path, &y.query, &y.to, y.status, &y.note), (&x.path, &x.query, &x.to, x.status, &x.note));
+        }
+
+        // Without a default, none is written, and it still loads.
+        let mut cfg = redirect_cfg();
+        let r = cfg.sites[0].redirect.as_mut().unwrap();
+        r.default = None;
+        r.rules.truncate(1);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("default = \""), "{text}");
+        assert!(!text.contains("note ="), "no empty note is written: {text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        back.validate().unwrap();
+        assert!(back.sites[0].redirect.as_ref().unwrap().default.is_none());
+    }
+
+    #[test]
+    fn redirect_sites_are_checked() {
+        let err = |cfg: &Config| format!("{:#}", cfg.validate().unwrap_err());
+
+        let mut cfg = redirect_cfg();
+        cfg.sites[0].upstream = "http://127.0.0.1:8080".into();
+        let e = err(&cfg);
+        assert!(e.contains("site \"old-blog\"") && e.contains("no upstream or upstream_tls"), "{e}");
+
+        let mut cfg = redirect_cfg();
+        cfg.sites[0].upstream_tls = Some(UpstreamTls::default());
+        assert!(err(&cfg).contains("no upstream or upstream_tls"), "{}", err(&cfg));
+
+        // Only the hub's proxy answers redirects; cloudflared can't.
+        let mut cfg = redirect_cfg();
+        cfg.connectors.push(Connector { name: "pi".into(), description: None });
+        cfg.sites[0].connector = "pi".into();
+        let e = err(&cfg);
+        assert!(e.contains("site \"old-blog\"") && e.contains("connector \"hub\""), "{e}");
+
+        // Neither an upstream nor a redirect.
+        let mut cfg = redirect_cfg();
+        cfg.sites[0].redirect = None;
+        let e = err(&cfg);
+        assert!(e.contains("site \"old-blog\"") && e.contains("no upstream"), "{e}");
+        let parsed: Config = toml::from_str("[[site]]\nname = \"bare\"\nhosts = [\"bare.example.com\"]\n")
+            .expect("upstream may be left out");
+        let e = err(&parsed);
+        assert!(e.contains("site \"bare\"") && e.contains("[site.redirect]"), "{e}");
+
+        // The rules are compiled, and a bad one names the site and the rule.
+        let mut cfg = redirect_cfg();
+        cfg.sites[0].redirect.as_mut().unwrap().rules[1].path = "^/(unclosed$".into();
+        let e = err(&cfg);
+        assert!(e.contains("site \"old-blog\"") && e.contains("redirect rule 2"), "{e}");
+        let mut cfg = redirect_cfg();
+        cfg.sites[0].redirect.as_mut().unwrap().rules[0].query = Some("(".into());
+        let e = err(&cfg);
+        assert!(e.contains("site \"old-blog\"") && e.contains("redirect rule 1"), "{e}");
+        let mut cfg = redirect_cfg();
+        cfg.sites[0].redirect.as_mut().unwrap().status = 200;
+        assert!(err(&cfg).contains("site \"old-blog\""), "{}", err(&cfg));
+    }
+
+    #[test]
+    fn serves_says_what_a_site_serves() {
+        assert_eq!(site("app", "app.example.com", "http://127.0.0.1:3000").serves(), "http://127.0.0.1:3000");
+        let mut cfg = redirect_cfg();
+        let s = &mut cfg.sites[0];
+        assert_eq!(s.serves(), "redirects: 2 rules, otherwise https://blog.example.com/");
+        let r = s.redirect.as_mut().unwrap();
+        r.rules.truncate(1);
+        r.default = None;
+        assert_eq!(s.serves(), "redirects: 1 rule, otherwise 404");
+        let r = s.redirect.as_mut().unwrap();
+        r.rules.clear();
+        r.default = Some("https://example.org/".into());
+        assert_eq!(s.serves(), "redirects: 0 rules, otherwise https://example.org/");
     }
 }

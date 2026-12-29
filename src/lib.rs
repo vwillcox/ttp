@@ -9,6 +9,7 @@ pub mod import_npm;
 pub mod jobs;
 pub mod ops;
 pub mod proxy;
+pub mod redirect;
 pub mod secrets;
 pub mod service;
 pub mod tls;

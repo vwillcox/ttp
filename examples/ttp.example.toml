@@ -102,3 +102,36 @@ upstream = "http://127.0.0.1:9000"
 exposure = "cloudflare"
 access = true
 enabled = false
+
+# A redirect site keeps a deleted site's URLs working, in place of its
+# .htaccess map: every request gets a redirect and nothing is proxied. It has
+# no upstream and stays on the hub, whose proxy answers it. Rules are Rust
+# regex patterns, tried in order against the raw request path (leading "/",
+# percent-encoding as sent); the first match wins. The query string is never
+# copied to the target. Uncomment to use.
+# [[site]]
+# name = "old-blog"
+# hosts = ["example.org", "www.example.org"]
+# exposure = "cloudflare"
+#
+# [site.redirect]
+# # Where requests no rule matches go. Without it they get 404.
+# default = "https://blog.example.org/"
+# # 301 (the default), 302, 303, 307 or 308. A rule can set its own.
+# status = 301
+#
+# # Old permalinks /2019/05/17/hello-world/ (and .../amp/) go to /post/hello-world.
+# # Single quotes keep the backslashes. $1, ${1} or ${name} insert captures,
+# # only after the target's host; $$ is a literal $.
+# [[site.redirect.rule]]
+# path = '^/\d{4}/\d{2}/\d{2}/([a-z0-9-]+)(?:/.*)?$'
+# to = "https://blog.example.org/post/$1"
+#
+# # The short link /?p=123. `query` is matched without the "?"; no query
+# # counts as an empty one. `note` is free text the web UI shows with the
+# # rule; its Redirects page also tests URLs and edits the rules.
+# [[site.redirect.rule]]
+# path = '^/$'
+# query = '(?:^|&)p=123(?:&|$)'
+# to = "https://blog.example.org/post/hello-world"
+# note = "the old short link"

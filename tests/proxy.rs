@@ -23,9 +23,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use ttp::config::{CertSource, Config, Exposure, PqPolicy, Server, Site};
+use ttp::config::{CertSource, Config, Exposure, PqPolicy, Redirect, Server, Site};
 
-const HOSTS: [&str; 5] = ["app.test", "other.test", "ws.test", "hsts.test", "down.test"];
+const HOSTS: [&str; 7] = ["app.test", "other.test", "ws.test", "hsts.test", "down.test", "old.test", "gone.test"];
 
 // ---------------------------------------------------------------- certificates
 
@@ -124,6 +124,8 @@ async fn closed_port() -> u16 {
 struct Harness {
     proxy: SocketAddr,
     certs: Certs,
+    /// The running proxy, for its access tap.
+    served: Arc<ttp::proxy::Proxy>,
 }
 
 fn site(name: &str, host: &str, upstream: String, certs: &Certs) -> Site {
@@ -141,8 +143,14 @@ fn site(name: &str, host: &str, upstream: String, certs: &Certs) -> Site {
         access: false,
         cert: CertSource::Files { cert: certs.cert.clone(), key: certs.key.clone() },
         upstream_tls: None,
+        redirect: None,
         notes: vec![],
     }
+}
+
+/// A `[site.redirect]` section, written as TOML.
+fn redirect(text: &str) -> Redirect {
+    toml::from_str(text).unwrap()
 }
 
 /// Start an upstream and a proxy serving all test hosts. `trusted` replaces
@@ -155,6 +163,33 @@ async fn start(trusted: Option<Vec<IpNet>>) -> Harness {
     let mut hsts = site("hsts", "hsts.test", up.clone(), &certs);
     hsts.hsts = true;
     let down = site("down", "down.test", format!("http://127.0.0.1:{}", closed_port().await), &certs);
+    // An old site's URLs, redirected to its new home.
+    let mut old = site("old", "old.test", String::new(), &certs);
+    old.hsts = true;
+    old.redirect = Some(redirect(
+        r#"
+        default = "https://blog.example.com/"
+        [[rule]]
+        path = '^/(\d{4})/(\d{2})/\d{2}/(?P<slug>[a-z0-9-]+)/?$'
+        to = "https://blog.example.com/${1}/${2}/${slug}"
+        [[rule]]
+        path = "^/$"
+        query = '(?:^|&)p=42(?:&|$)'
+        to = "https://blog.example.com/post/archiving"
+        status = 302
+        "#,
+    ));
+    // Rules but no default: anything else is a 404.
+    let mut gone = site("gone", "gone.test", String::new(), &certs);
+    gone.force_https = false;
+    gone.redirect = Some(redirect(
+        r#"
+        status = 308
+        [[rule]]
+        path = "^/kept$"
+        to = "https://example.com/kept"
+        "#,
+    ));
 
     let mut server = Server::default();
     if let Some(t) = trusted {
@@ -168,6 +203,8 @@ async fn start(trusted: Option<Vec<IpNet>>) -> Harness {
             ws,
             hsts,
             down,
+            old,
+            gone,
         ],
         ..Default::default()
     };
@@ -179,7 +216,7 @@ async fn start(trusted: Option<Vec<IpNet>>) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
     tokio::spawn(built.proxy.clone().serve(listener, built.acceptor.clone()));
-    Harness { proxy, certs }
+    Harness { proxy, certs, served: built.proxy.clone() }
 }
 
 impl Harness {
@@ -378,4 +415,101 @@ async fn http2_clients_are_proxied() {
     assert_eq!(r.echoed_one("path"), Some("/h2"));
     assert_eq!(r.echoed_one("host"), Some("app.test"));
     assert_eq!(r.echoed_one("x-forwarded-proto"), Some("https"));
+}
+
+// ---------------------------------------------------------------- redirect sites
+
+#[tokio::test]
+async fn a_redirect_rule_answers_with_its_target_and_captures() {
+    let h = start(None).await;
+    let r = h.get("old.test", "old.test", "/2018/09/30/a-fresh-start/?utm_source=x", &[]).await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY, "{}", r.body);
+    assert_eq!(r.headers["location"], "https://blog.example.com/2018/09/a-fresh-start", "the query is not copied");
+    assert!(r.echoed("host").is_empty(), "nothing is proxied: {}", r.body);
+
+    // The same over HTTP/2, where the path comes from :path.
+    let stream = h.connect("old.test", &[b"h2"]).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(conn);
+    let req = Request::get("https://old.test/2019/01/02/other").body(Empty::<Bytes>::new()).unwrap();
+    let r = Reply::read(sender.send_request(req).await.unwrap()).await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY, "{}", r.body);
+    assert_eq!(r.headers["location"], "https://blog.example.com/2019/01/other");
+}
+
+#[tokio::test]
+async fn a_redirect_rule_can_need_a_query() {
+    let h = start(None).await;
+    let r = h.get("old.test", "old.test", "/?utm=x&p=42", &[]).await;
+    assert_eq!(r.status, StatusCode::FOUND, "the rule's own status");
+    assert_eq!(r.headers["location"], "https://blog.example.com/post/archiving");
+    // Another id, or none, falls through to the default.
+    for path in ["/?p=421", "/"] {
+        let r = h.get("old.test", "old.test", path, &[]).await;
+        assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY, "{path}");
+        assert_eq!(r.headers["location"], "https://blog.example.com/", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn unmatched_paths_go_to_the_default_or_get_a_404() {
+    let h = start(None).await;
+    let r = h.get("old.test", "old.test", "/about-me/", &[]).await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(r.headers["location"], "https://blog.example.com/");
+
+    let r = h.get("gone.test", "gone.test", "/kept", &[]).await;
+    assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT, "the site's status");
+    assert_eq!(r.headers["location"], "https://example.com/kept");
+    let r = h.get("gone.test", "gone.test", "/elsewhere", &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r.headers.get("location").is_none());
+    assert_eq!(r.body, "not found");
+}
+
+#[tokio::test]
+async fn redirect_sites_add_hsts_when_enabled() {
+    let h = start(None).await;
+    let r = h.get("old.test", "old.test", "/anything", &[]).await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(r.headers["strict-transport-security"], "max-age=63072000");
+    for path in ["/kept", "/elsewhere"] {
+        let r = h.get("gone.test", "gone.test", path, &[]).await;
+        assert!(r.headers.get("strict-transport-security").is_none(), "{path}: hsts is off");
+    }
+}
+
+#[tokio::test]
+async fn a_plain_http_visitor_is_sent_to_https_before_any_redirect_rule() {
+    let visitor = [("cf-visitor", r#"{"scheme":"http"}"#)];
+    let h = start(None).await; // default trusts 127.0.0.1
+    let r = h.get("old.test", "old.test", "/2018/09/30/a-fresh-start/?x=1", &visitor).await;
+    assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT, "{}", r.body);
+    assert_eq!(r.headers["location"], "https://old.test/2018/09/30/a-fresh-start/?x=1");
+    // With force_https off, the rules answer at once.
+    let r = h.get("gone.test", "gone.test", "/kept", &visitor).await;
+    assert_eq!(r.headers["location"], "https://example.com/kept");
+
+    // From an untrusted peer the header means nothing.
+    let h = start(Some(vec![])).await;
+    let r = h.get("old.test", "old.test", "/2018/09/30/a-fresh-start/", &visitor).await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(r.headers["location"], "https://blog.example.com/2018/09/a-fresh-start");
+}
+
+#[tokio::test]
+async fn redirect_answers_are_in_the_access_tap_so_verify_sees_them() {
+    let h = start(None).await;
+    let tag = ttp::verify::new_tag();
+    let r = h.get("old.test", "old.test", &format!("/?{tag}&n=1"), &[]).await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+    let e = h.served.access_tap().find(&tag).expect("the tagged request is recorded");
+    assert_eq!((e.site.as_str(), e.host.as_str(), e.status), ("old", "old.test", 301));
+    assert_eq!(e.path, format!("/?{tag}&n=1"));
+
+    let r = h.get("gone.test", "gone.test", &format!("/elsewhere?{tag}&n=2"), &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let e = h.served.access_tap().find(&tag).unwrap();
+    assert_eq!((e.site.as_str(), e.status), ("gone", 404), "a 404 is recorded too");
 }
