@@ -55,6 +55,11 @@ enum Cmd {
     Check,
     /// List configured sites.
     Sites,
+    /// The read-only status feed for a dashboard elsewhere in the house.
+    Status {
+        #[command(subcommand)]
+        action: StatusCmd,
+    },
     /// Import proxy hosts from Nginx Proxy Manager's database.sqlite.
     ImportNpm {
         /// Path to a copy of NPM's database.sqlite.
@@ -95,6 +100,16 @@ enum UiCmd {
         /// Label for the new passkey, e.g. "laptop".
         #[arg(long, default_value = "passkey")]
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum StatusCmd {
+    /// Print the connection code to paste into the dashboard. It lets whoever has it read the feed.
+    Code {
+        /// Make a new token first, so codes given out before stop working.
+        #[arg(long)]
+        new: bool,
     },
 }
 
@@ -284,6 +299,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 let name = if s.enabled { s.name.clone() } else { format!("{} (off)", s.name) };
                 println!("{name:<28} {exposure:<10} {:<9} {:<28} {}", s.connector, s.serves(), s.hosts.join(", "));
             }
+        }
+        Cmd::Status { action: StatusCmd::Code { new } } => {
+            let cfg = Config::load(&config_path)?;
+            let status = cfg.status.context(
+                "the status feed is off: add a [status] section with listen = \"<this machine's address>:7443\" to the config",
+            )?;
+            println!("{}", ttp::status::code(&ttp::status::default_dir(), status.listen, new)?);
         }
         Cmd::ImportNpm { db, npm_data, force } => {
             if config_path.exists() && !force {

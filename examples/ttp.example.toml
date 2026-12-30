@@ -41,6 +41,13 @@ access_emails = ["you@example.com"]
 # The read-only dashboard, started by `ttp serve` (or alone with `ttp ui`).
 listen = "127.0.0.1:7080"
 
+# A read-only status feed for a dashboard elsewhere in the house. Off unless
+# this section is here. Use this machine's own private address, restart, then
+# run `ttp status code`.
+# [status]
+# listen = "192.168.1.10:7443"
+# check_every = 60
+
 # A second machine running only cloudflared (`ttp connector bundle nas --out ...`).
 [[connector]]
 name = "nas"

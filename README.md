@@ -433,6 +433,50 @@ refuses unless `public_host` is served by an enabled hub site with
 `access = true` and upstream `ui.listen`. The UI never edits `[ui]` or that
 site, so it can't cut itself off or loosen its own protection.
 
+## Status feed
+
+A small read-only feed of how every site is doing, for a dashboard elsewhere
+in the house. [HomeCanvas](https://gethomecanvas.com)'s ttp widget reads it.
+It is off until you add a section with this machine's address on your
+network:
+
+```toml
+[status]
+listen = "192.168.1.10:7443"   # a private address or loopback; anything else is refused
+check_every = 60               # seconds between checks (the default)
+```
+
+Restart `serve`, then print the connection code and paste it into the
+dashboard:
+
+```sh
+ttp status code          # the address, the feed's certificate fingerprint and a token
+ttp status code --new    # the same with a new token; older codes stop working at once
+```
+
+`GET /v1/status`, with the token as a bearer token, answers with JSON. For
+each site it gives:
+- whether it's up, and if not, why: its app doesn't answer, it answers with
+  an error, the hub's tunnel is down, or its certificate is no good;
+- how long its last check took, and since when it has been up or down;
+- the days left on its certificate;
+- its requests and server errors in the last hour and day.
+
+ttp asks a hub site's app for `/` directly, and a connector's site by its
+public name. A site that fails is asked again 5 seconds later before it's
+called down. Any answer below 500 counts as up. Some connector sites can't be
+checked from the hub, and are given as `unknown`: ones that aren't published
+through Cloudflare, ones with only wildcard names, and ones behind Access,
+whose login answers even when the app is gone. Requests are counted in
+memory from when `serve` starts, and only for the hub's own sites: a
+connector's visitors never pass through ttp.
+
+The feed is separate from the web UI and can change nothing. It uses TLS 1.3
+with a certificate of its own, and says nothing about visitors or about where
+the apps are. The code lets whoever has it read the feed, so treat it like a
+password. A ttp from before the feed refuses a config with a `[status]`
+section: take it out before going back to one.
+
 ## Migrating from Nginx Proxy Manager
 
 Import NPM's sites from a **copy** of its database. ttp opens it read-only

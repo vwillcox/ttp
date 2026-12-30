@@ -172,6 +172,11 @@ impl Hub {
         self.proxy.access_tap()
     }
 
+    /// Requests per site since ttp started.
+    pub fn traffic(&self) -> &crate::traffic::Traffic {
+        self.proxy.traffic()
+    }
+
     /// A Cloudflare client with the API token from the keychain of this
     /// session. The token is read once and kept (forgotten on SIGHUP); a
     /// keychain that doesn't answer (a prompt on the hub's screen) gives an
@@ -254,10 +259,9 @@ impl Hub {
 
     fn install(&self, new: Arc<Config>, prepared: Prepared) {
         let old = self.cfg.load_full();
-        let section = |c: &Config| (toml::to_string(&c.server).ok(), toml::to_string(&c.ui).ok());
+        let section = |c: &Config| (toml::to_string(&c.server).ok(), toml::to_string(&c.ui).ok(), c.status.clone());
         if section(&old) != section(&new) {
-            let msg =
-                "listen addresses, TLS policy, trusted proxies and the dashboard settings change on the next restart";
+            let msg = "listen addresses, TLS policy, trusted proxies, the dashboard and the status feed change on the next restart";
             warn!("{msg}");
             *self.restart_needed.lock().expect("restart lock") = Some(msg.into());
         }

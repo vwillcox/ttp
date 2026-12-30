@@ -78,6 +78,13 @@ fn client(resolve: Option<(&str, SocketAddr)>) -> Result<reqwest::Client> {
     b.build().context("building the HTTP client")
 }
 
+/// One request for `https://<host>/` by its public name, for a site the hub
+/// doesn't serve itself. Redirects aren't followed.
+pub async fn check_public(host: &str, timeout: Duration) -> Result<u16> {
+    let resp = client(None)?.get(format!("https://{host}/")).timeout(timeout).send().await?;
+    Ok(resp.status().as_u16())
+}
+
 /// Send tagged requests to `https://<host>/` until the hub's access tap
 /// shows one (hub sites) or one is answered (connector sites), or `timeout`
 /// passes. Cloudflare's edge can take several seconds to follow a DNS

@@ -36,9 +36,10 @@ use tracing::{debug, info, warn};
 use crate::config::{self, Config, Site};
 use crate::redirect::Redirector;
 use crate::tls;
+use crate::traffic::Traffic;
 
 pub type Body = UnsyncBoxBody<Bytes, hyper::Error>;
-type UpstreamClient = Client<HttpsConnector<HttpConnector>, Incoming>;
+type UpstreamClient<B = Incoming> = Client<HttpsConnector<HttpConnector>, B>;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -128,6 +129,15 @@ fn build_route(site: &Site, provider: Arc<CryptoProvider>) -> Result<Route> {
 }
 
 fn build_upstream(site: &Site, provider: Arc<CryptoProvider>) -> Result<Upstream> {
+    let (scheme, authority, client) = upstream_client(site, provider)?;
+    Ok(Upstream { scheme, authority, client, websockets: site.websockets })
+}
+
+fn upstream_client<B>(site: &Site, provider: Arc<CryptoProvider>) -> Result<(Scheme, Authority, UpstreamClient<B>)>
+where
+    B: hyper::body::Body + Send,
+    B::Data: Send,
+{
     let parts = config::parse_upstream(&site.upstream)?.into_parts();
     let (scheme, authority) = (parts.scheme.unwrap(), parts.authority.unwrap());
 
@@ -148,13 +158,35 @@ fn build_upstream(site: &Site, provider: Arc<CryptoProvider>) -> Result<Upstream
     };
     let connector = builder.enable_http1().wrap_connector(http);
     let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).build(connector);
-    Ok(Upstream { scheme, authority, client, websockets: site.websockets })
+    Ok((scheme, authority, client))
+}
+
+/// Ask a hub site's upstream for its front page, over a new connection made
+/// the way the proxy makes them (its CA, client certificate and server name).
+/// Returns the HTTP status; the page itself isn't read. Never logged or
+/// counted as a visit.
+pub async fn check_upstream(site: &Site, timeout: Duration) -> Result<StatusCode> {
+    let (scheme, authority, client) = upstream_client::<Empty<Bytes>>(site, tls::provider(config::PqPolicy::Prefer))?;
+    // A wildcard has no name of its own to ask for.
+    let host = site.hosts.iter().find(|h| !h.starts_with('*')).map_or(authority.as_str(), |h| h.as_str());
+    let req = Request::builder()
+        .uri(Uri::builder().scheme(scheme).authority(authority.clone()).path_and_query("/").build()?)
+        .header(header::HOST, host)
+        .header(header::USER_AGENT, concat!("ttp-status/", env!("CARGO_PKG_VERSION")))
+        .header("x-forwarded-host", host)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-real-ip", "127.0.0.1")
+        .body(Empty::new())?;
+    let resp = tokio::time::timeout(timeout, client.request(req)).await.context("no answer in time")??;
+    Ok(resp.status())
 }
 
 pub struct Proxy {
     routes: ArcSwap<RouteTable>,
     trusted: Vec<IpNet>,
     tap: Arc<AccessTap>,
+    traffic: Traffic,
 }
 
 /// Entries the access tap keeps.
@@ -274,7 +306,12 @@ pub async fn shutdown_signal() {
 
 impl Proxy {
     pub fn new(routes: RouteTable, trusted: Vec<IpNet>) -> Arc<Proxy> {
-        Arc::new(Proxy { routes: ArcSwap::from_pointee(routes), trusted, tap: Arc::default() })
+        Arc::new(Proxy {
+            routes: ArcSwap::from_pointee(routes),
+            trusted,
+            tap: Arc::default(),
+            traffic: Traffic::default(),
+        })
     }
 
     /// Recent requests through this proxy.
@@ -282,9 +319,16 @@ impl Proxy {
         &self.tap
     }
 
+    /// Requests per site since the proxy started.
+    pub fn traffic(&self) -> &Traffic {
+        &self.traffic
+    }
+
     fn tap(&self, route: &Route, host: &str, client_ip: IpAddr, method: &Method, path: &str, status: StatusCode) {
+        let time = SystemTime::now();
+        self.traffic.record(&route.site, status.as_u16(), time);
         self.tap.record(AccessEntry {
-            time: SystemTime::now(),
+            time,
             site: route.site.clone(),
             host: host.to_owned(),
             client_ip,
