@@ -174,6 +174,19 @@ pub trait Backend: Send + Sync + 'static {
     fn tunnel(&self) -> Option<crate::hub::TunnelStatus> {
         None
     }
+    /// ttp's own request counts from `since` (Unix seconds) on. May read the
+    /// disk.
+    fn visits(&self, _since: u64) -> Result<Vec<crate::visits::Row>> {
+        Ok(Vec::new())
+    }
+    /// A site's server errors from `since` on, as ttp saw them.
+    fn server_errors(&self, _site: &str, _since: u64) -> Result<Vec<crate::visits::ErrorRow>> {
+        Ok(Vec::new())
+    }
+    /// A site's latest requests, newest first, since ttp started.
+    fn recent_requests(&self, _site: &str, _n: usize) -> Vec<crate::hub::AccessEntry> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

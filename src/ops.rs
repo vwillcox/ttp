@@ -25,6 +25,7 @@ use crate::verify::{self, Verified};
 pub async fn serve(config_path: PathBuf, cfg: Config) -> Result<()> {
     let hub = Hub::start(config_path, cfg).await?;
     crate::web::spawn_hub(hub.clone()).await;
+    crate::status::spawn(&hub);
     crate::proxy::shutdown_signal().await;
     info!("shutting down");
     hub.shutdown().await

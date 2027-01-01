@@ -235,6 +235,7 @@ Cloudflare API token (one token, scoped):
 | Account › Access: Apps and Policies › Edit | your account |
 | Zone › DNS › Edit | only the zones ttp manages |
 | Zone › Zone › Read | the same zones |
+| Zone › Analytics › Read | the same zones (optional: the web UI's Traffic pages) |
 
 Never the Global API Key. Zone settings aren't needed: ttp redirects
 plain-HTTP visitors and adds HSTS itself. Set an expiry and an IP filter
@@ -355,10 +356,12 @@ with every site as `lan`; change each site's exposure as you move it.
 | `src/acme.rs` | Let's Encrypt via instant-acme: accounts, profiles, DNS-01, ARI, certificate files, the renewal loop |
 | `src/cloudflare/mod.rs` | Cloudflare API client: accounts, zones, tunnels, ingress, DNS records, Access apps; implements `Dns01` |
 | `src/cloudflare/plan.rs` | Read-only live state and the planner that turns the config into changes |
+| `src/cloudflare/analytics.rs` | Requests per hostname, hour, country and status from the GraphQL Analytics API |
 | `src/cloudflare/apply.rs` | Applies changes in a safe order, writes rollback files before any DNS replacement, and rolls back |
 | `src/tunnel.rs` | Finds and supervises cloudflared, tunnel token files, connector bundles (docker compose, systemd) |
 | `src/service.rs` | LaunchAgent and systemd unit generation, install, uninstall and status |
 | `src/hub.rs` | The running hub: current config (validate, save with history, hot reload, SIGHUP), cloudflared status, jobs, the access-log tap |
+| `src/visits.rs` | Requests per site, hour and country: ttp's own lasting counts (SQLite), Cloudflare's, and the totals drawn from either |
 | `src/jobs.rs` | Background jobs with a live, replayable log for the UI |
 | `src/verify.rs` | Tagged-request checks that a hostname reaches the right machine through its tunnel, post-quantum |
 | `src/ops.rs` | Operations shared by the CLI and the web UI: serve, issue, plan, apply, rollback, move, remove, host filters, tunnel tokens, connector bundles |
@@ -366,6 +369,7 @@ with every site as `lan`; change each site's exposure as you move it.
 | `src/web/access.rs` | Cloudflare Access JWT verification with cached, refreshed team keys |
 | `src/web/auth.rs`, `login.rs` | Passkeys (webauthn-rs), enrolment codes, sessions, step-up; the sign-in and enrolment endpoints |
 | `src/web/handlers.rs`, `forms.rs`, `pages.rs`, `view.rs` | Pages and forms: sites, Cloudflare plan, rollback, connectors, jobs, activity |
+| `src/web/traffic.rs` | The Traffic pages and their server-drawn SVG charts |
 | `src/web/backend.rs`, `hub_backend.rs` | What the UI may ask of the hub (config edits, jobs), and its implementation over `Hub` |
 | `src/web/audit.rs`, `limit.rs`, `store.rs`, `tar.rs` | Audit log, rate limits, owner-only state files, the bundle `.tar` |
 | `src/main.rs` | CLI |
@@ -385,6 +389,7 @@ CLI (global `--config <file>`, default `<platform config dir>/ttp/ttp.toml`):
 | `ttp secret set\|check\|delete <cloudflare\|mythic-beasts>` | Manage credentials in the OS keychain; `set` checks a Cloudflare token before saving it |
 | `ttp cert issue <site> [--staging]` | Issue a site's certificate now via DNS-01 |
 | `ttp cloudflare status` | Account, zones, tunnels and ttp's Access apps (read-only) |
+| `ttp cloudflare traffic` | Requests per site over the last 7 days, from Cloudflare's analytics (read-only) |
 | `ttp cloudflare plan [--connector NAME]` | Show what `apply` would change (read-only) |
 | `ttp cloudflare apply [--connector NAME] [--host H]... [--tunnel-only] [--yes]` | Make the changes; `--host` limits DNS/Access changes to those names, `--tunnel-only` skips them |
 | `ttp cloudflare rollback <file> [--yes]` | Restore DNS records from a rollback file |

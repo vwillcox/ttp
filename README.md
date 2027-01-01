@@ -112,6 +112,7 @@ no post-quantum certificates yet. What ttp protects against is
   | Account | Access: Apps and Policies · Edit |
   | Zone (only the zones ttp manages) | DNS · Edit |
   | Zone (the same zones) | Zone · Read |
+  | Zone (the same zones) | Analytics · Read (optional, for the [Traffic pages](#web-ui)) |
 
   Create it at *My Profile → API Tokens → Create Custom Token*. Give it an
   **expiry date**. If your home IP is stable, add a **client IP address
@@ -332,6 +333,24 @@ for setup: the API token, the first passkey and the service.
   A change from a page that is out of date is refused, because rule numbers
   may have moved: the rules changed in another tab or in the file since it
   was opened.
+- **Traffic.** A panel for every site with its requests over the last 24
+  hours or 7 days, the countries they came from and any server errors. Each
+  site's own page adds requests per hour, the time of day, kinds of answer
+  the server
+  errors (what was requested, and whether the app, ttp or Cloudflare failed)
+  and, for hub sites, the latest requests. There are two sources:
+  - *Cloudflare's analytics*, used for sites published through Cloudflare
+    when the API token has **Analytics · Read**. They cover connector sites
+    and what Cloudflare's edge answers itself. Busy zones are estimated from
+    a sample. They're fetched at most every 5 minutes.
+  - *ttp's own counts*, for every request the hub's proxy answers. They
+    start when you first run a version with this page, and are kept for 90
+    days in `<data dir>/ttp/traffic.sqlite` (0600): counts per site, hour,
+    country and kind of answer, with no addresses. For server errors only,
+    the path is kept too, without its query string (the last 5,000). The latest
+    requests do show addresses, and are kept in memory only.
+
+  Countries are Cloudflare's estimate. Times follow your browser's timezone.
 - **Certificates.** Issue or re-issue a site's certificate, with a live
   log.
 - **Move to tunnel.** This is the canary flow, in one job:
@@ -432,6 +451,50 @@ The config refuses to load if `public_host` is set without `access`. It also
 refuses unless `public_host` is served by an enabled hub site with
 `access = true` and upstream `ui.listen`. The UI never edits `[ui]` or that
 site, so it can't cut itself off or loosen its own protection.
+
+## Status feed
+
+A small read-only feed of how every site is doing, for a dashboard elsewhere
+in the house. [HomeCanvas](https://gethomecanvas.com)'s ttp widget reads it.
+It is off until you add a section with this machine's address on your
+network:
+
+```toml
+[status]
+listen = "192.168.1.10:7443"   # a private address or loopback; anything else is refused
+check_every = 60               # seconds between checks (the default)
+```
+
+Restart `serve`, then print the connection code and paste it into the
+dashboard:
+
+```sh
+ttp status code          # the address, the feed's certificate fingerprint and a token
+ttp status code --new    # the same with a new token; older codes stop working at once
+```
+
+`GET /v1/status`, with the token as a bearer token, answers with JSON. For
+each site it gives:
+- whether it's up, and if not, why: its app doesn't answer, it answers with
+  an error, the hub's tunnel is down, or its certificate is no good;
+- how long its last check took, and since when it has been up or down;
+- the days left on its certificate;
+- its requests and server errors in the last hour and day.
+
+ttp asks a hub site's app for `/` directly, and a connector's site by its
+public name. A site that fails is asked again 5 seconds later before it's
+called down. Any answer below 500 counts as up. Some connector sites can't be
+checked from the hub, and are given as `unknown`: ones that aren't published
+through Cloudflare, ones with only wildcard names, and ones behind Access,
+whose login answers even when the app is gone. Requests are counted in
+memory from when `serve` starts, and only for the hub's own sites: a
+connector's visitors never pass through ttp.
+
+The feed is separate from the web UI and can change nothing. It uses TLS 1.3
+with a certificate of its own, and says nothing about visitors or about where
+the apps are. The code lets whoever has it read the feed, so treat it like a
+password. A ttp from before the feed refuses a config with a `[status]`
+section: take it out before going back to one.
 
 ## Migrating from Nginx Proxy Manager
 
@@ -600,6 +663,7 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' \
 | `ttp sites` | List configured sites |
 | `ttp cert issue <site> [--staging]` | Issue or re-issue a site's certificate now (DNS-01) |
 | `ttp cloudflare status` | Account, zones, tunnels and ttp's Access apps (read-only) |
+| `ttp cloudflare traffic` | Requests per site over the last 7 days, from Cloudflare's analytics (read-only) |
 | `ttp cloudflare plan [--connector <name>]` | What `apply` would change; default connector `hub` (read-only) |
 | `ttp cloudflare apply [--connector <name>] [--host <host>]... [--tunnel-only] [--yes]` | Make the planned changes; DNS replacements and deletions saved for rollback first. `--tunnel-only`: tunnel and ingress only, no DNS or Access |
 | `ttp cloudflare rollback <file> [--yes]` | Put back the DNS records saved in a rollback file |

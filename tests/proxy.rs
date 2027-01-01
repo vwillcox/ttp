@@ -513,3 +513,24 @@ async fn redirect_answers_are_in_the_access_tap_so_verify_sees_them() {
     let e = h.served.access_tap().find(&tag).unwrap();
     assert_eq!((e.site.as_str(), e.status), ("gone", 404), "a 404 is recorded too");
 }
+
+#[tokio::test]
+async fn visits_are_counted_with_the_country_only_from_trusted_peers() {
+    for (trusted, country) in [(None, "FR"), (Some(vec![]), ttp::visits::LAN)] {
+        let h = start(trusted).await;
+        let recorder = Arc::new(ttp::visits::Recorder::in_memory().unwrap());
+        h.served.record_visits(recorder.clone());
+        let visitor = [("cf-ipcountry", "FR"), ("cf-connecting-ip", "203.0.113.9")];
+        h.get("app.test", "app.test", "/", &visitor).await;
+        h.get("app.test", "app.test", "/again", &visitor).await;
+        h.get("down.test", "down.test", "/", &visitor).await;
+        let mut rows = recorder.rows(0).unwrap();
+        rows.sort_by(|a, b| a.site.cmp(&b.site));
+        let got: Vec<_> = rows.iter().map(|r| (r.site.as_str(), r.country.as_str(), r.class, r.count)).collect();
+        assert_eq!(got, [("app", country, 2, 2), ("down", country, 5, 1)]);
+        assert_eq!(h.served.access_tap().recent_for("app", 10).len(), 2);
+        let errors = recorder.errors("down", 0).unwrap();
+        assert!(matches!(&errors[..], [e] if matches!(&e.cause, ttp::visits::Cause::NoAnswer(w) if !w.is_empty())));
+        assert!(recorder.errors("app", 0).unwrap().is_empty());
+    }
+}

@@ -32,6 +32,7 @@ pub mod pages;
 mod redirects;
 pub mod store;
 mod tar;
+mod traffic;
 pub mod view;
 
 use std::future::Future;
@@ -54,6 +55,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::config::{Config, UiAccess};
+use crate::visits::CfTraffic;
 use access::{AccessVerifier, KeyFetcher};
 use auth::{Auth, Rp, Session};
 use backend::Backend;
@@ -61,6 +63,13 @@ use view::CfView;
 
 /// Loads the Cloudflare page's data. Replaced in tests.
 pub type Fetcher = Arc<dyn Fn(Arc<Config>) -> Pin<Box<dyn Future<Output = CfView> + Send>> + Send + Sync>;
+
+/// Loads Cloudflare's traffic counts. Replaced in tests.
+pub type TrafficFetcher = Arc<dyn Fn(Arc<Config>) -> Pin<Box<dyn Future<Output = CfTraffic> + Send>> + Send + Sync>;
+
+/// Traffic counts are cached this long: they lag by a few minutes anyway,
+/// and each fetch is a query per zone and day.
+const TRAFFIC_TTL: Duration = Duration::from_secs(300);
 
 /// Cloudflare data is cached this long, so page views don't hammer the API.
 pub const CACHE_TTL: Duration = Duration::from_secs(60);
@@ -97,6 +106,7 @@ pub fn loopback_cookie(port: u16) -> String {
 
 /// The Access verifier for the `ui.access` it was built from.
 type AccessSlot = Arc<std::sync::Mutex<Option<(UiAccess, Arc<AccessVerifier>)>>>;
+type TrafficCache = Arc<Mutex<Option<(Instant, Arc<CfTraffic>)>>>;
 type CfCache = Arc<Mutex<Option<(Instant, Arc<CfView>)>>>;
 
 #[derive(Clone)]
@@ -107,6 +117,8 @@ pub struct AppState {
     fetcher: Fetcher,
     fetch_timeout: Duration,
     cache: CfCache,
+    traffic_fetcher: TrafficFetcher,
+    traffic_cache: TrafficCache,
     auth: Arc<Auth>,
     audit: audit::Audit,
     access: AccessSlot,
@@ -128,6 +140,8 @@ impl AppState {
             fetcher: Arc::new(|cfg: Arc<Config>| Box::pin(async move { view::fetch_cloudflare(&cfg).await })),
             fetch_timeout: FETCH_TIMEOUT,
             cache: Arc::default(),
+            traffic_fetcher: Arc::new(|cfg: Arc<Config>| Box::pin(async move { traffic::fetch(&cfg).await })),
+            traffic_cache: Arc::default(),
             auth: Arc::new(Auth::new(&data)),
             audit: audit::Audit::new(&data),
             access: Arc::default(),
@@ -146,6 +160,11 @@ impl AppState {
 
     pub fn with_fetcher(mut self, fetcher: Fetcher) -> Self {
         self.fetcher = fetcher;
+        self
+    }
+
+    pub fn with_traffic_fetcher(mut self, fetcher: TrafficFetcher) -> Self {
+        self.traffic_fetcher = fetcher;
         self
     }
 
@@ -210,6 +229,26 @@ impl AppState {
         });
         *cache = Some((Instant::now(), view.clone()));
         view
+    }
+
+    /// Cloudflare's traffic counts, fetched and cached like [`Self::cloudflare`].
+    async fn cloudflare_traffic(&self) -> Arc<CfTraffic> {
+        let mut cache = self.traffic_cache.lock().await;
+        if let Some((at, t)) = cache.as_ref()
+            && at.elapsed() < if t.errors.is_empty() { TRAFFIC_TTL } else { MIN_REFRESH }
+        {
+            return t.clone();
+        }
+        let fetch = (self.traffic_fetcher)(self.config());
+        let t = Arc::new(match tokio::time::timeout(self.fetch_timeout, fetch).await {
+            Ok(t) => t,
+            Err(_) => CfTraffic {
+                errors: vec![format!("no answer within {} s", self.fetch_timeout.as_secs())],
+                ..Default::default()
+            },
+        });
+        *cache = Some((Instant::now(), t.clone()));
+        t
     }
 
     /// Cloudflare data already fetched and still fresh, without waiting for
@@ -314,6 +353,8 @@ pub fn router(state: AppState) -> Router {
         .route("/sites/{name}/redirects/{n}/edit", get(handlers::edit_rule_page))
         .route("/sites/{name}/redirects/{n}/move", post(handlers::move_rule))
         .route("/sites/{name}/redirects/{n}/delete", get(handlers::delete_rule_page).post(handlers::delete_rule))
+        .route("/traffic", get(traffic::overview))
+        .route("/sites/{name}/traffic", get(traffic::site_page))
         .route("/connectors", get(handlers::connectors_page).post(handlers::add_connector))
         .route("/connectors/{name}/bundle", post(handlers::connector_bundle))
         .route("/jobs", get(handlers::jobs_page))

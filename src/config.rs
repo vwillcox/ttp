@@ -24,6 +24,10 @@ pub struct Config {
     pub cloudflare: CloudflareCfg,
     #[serde(default)]
     pub ui: Ui,
+    /// The read-only status feed, for a dashboard elsewhere in the house. Off
+    /// unless this section is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<StatusCfg>,
     /// Machines other than the hub that run a tunnel connector.
     #[serde(default, rename = "connector", skip_serializing_if = "Vec::is_empty")]
     pub connectors: Vec<Connector>,
@@ -126,6 +130,31 @@ pub struct UiAccess {
 
 fn default_ui_listen() -> SocketAddr {
     "127.0.0.1:7080".parse().unwrap()
+}
+
+/// The status feed: how each site is doing, as JSON over TLS, for whoever has
+/// the token (see [`crate::status`]). It can change nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusCfg {
+    /// This machine's address on the home network, e.g. "192.168.1.10:7443".
+    /// Loopback and private addresses only.
+    pub listen: SocketAddr,
+    /// Seconds between checks of every site.
+    #[serde(default = "default_check_every")]
+    pub check_every: u64,
+}
+
+fn default_check_every() -> u64 {
+    60
+}
+
+/// Loopback, or an address that only exists inside a private network.
+fn private_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(a) => a.is_loopback() || a.is_private(),
+        std::net::IpAddr::V6(a) => a.is_loopback() || a.is_unique_local(),
+    }
 }
 
 /// Cloudflare account settings. The API token lives in the OS keychain.
@@ -500,6 +529,17 @@ impl Config {
             );
         }
         self.validate_ui_public()?;
+        if let Some(s) = &self.status {
+            if !private_ip(s.listen.ip()) {
+                bail!(
+                    "status.listen {} must be this machine's own private address (such as 192.168.1.10:7443) or loopback",
+                    s.listen
+                );
+            }
+            if !(15..=3600).contains(&s.check_every) {
+                bail!("status.check_every must be between 15 and 3600 seconds");
+            }
+        }
         if !valid_label(&self.cloudflare.tunnel_prefix) {
             bail!("cloudflare.tunnel_prefix must be lowercase letters, digits and dashes");
         }

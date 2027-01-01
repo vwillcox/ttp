@@ -55,6 +55,11 @@ enum Cmd {
     Check,
     /// List configured sites.
     Sites,
+    /// The read-only status feed for a dashboard elsewhere in the house.
+    Status {
+        #[command(subcommand)]
+        action: StatusCmd,
+    },
     /// Import proxy hosts from Nginx Proxy Manager's database.sqlite.
     ImportNpm {
         /// Path to a copy of NPM's database.sqlite.
@@ -95,6 +100,16 @@ enum UiCmd {
         /// Label for the new passkey, e.g. "laptop".
         #[arg(long, default_value = "passkey")]
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum StatusCmd {
+    /// Print the connection code to paste into the dashboard. It lets whoever has it read the feed.
+    Code {
+        /// Make a new token first, so codes given out before stop working.
+        #[arg(long)]
+        new: bool,
     },
 }
 
@@ -147,6 +162,12 @@ enum CertCmd {
 enum CfCmd {
     /// Show the account, zones, tunnels and ttp's Access apps. Read-only.
     Status,
+    /// Requests per site over the last 7 days, from Cloudflare's analytics. Read-only.
+    Traffic {
+        /// List this site's server errors too.
+        #[arg(long)]
+        errors: Option<String>,
+    },
     /// Show what `apply` would change for a connector. Read-only.
     Plan {
         #[arg(long, default_value = "hub")]
@@ -285,6 +306,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{name:<28} {exposure:<10} {:<9} {:<28} {}", s.connector, s.serves(), s.hosts.join(", "));
             }
         }
+        Cmd::Status { action: StatusCmd::Code { new } } => {
+            let cfg = Config::load(&config_path)?;
+            let status = cfg.status.context(
+                "the status feed is off: add a [status] section with listen = \"<this machine's address>:7443\" to the config",
+            )?;
+            println!("{}", ttp::status::code(&ttp::status::default_dir(), status.listen, new)?);
+        }
         Cmd::ImportNpm { db, npm_data, force } => {
             if config_path.exists() && !force {
                 bail!("{} already exists; pass --force to overwrite it", config_path.display());
@@ -409,6 +437,32 @@ async fn cert(action: CertCmd, cfg: &Config) -> Result<()> {
 async fn cloudflare(action: CfCmd, cfg: &Config) -> Result<()> {
     use ttp::cloudflare::{self as cf, Client};
     match action {
+        CfCmd::Traffic { errors } => {
+            use ttp::visits::{self, Totals};
+            let t = visits::fetch_cloudflare(&Client::from_keychain()?, cfg).await?;
+            let start = visits::period_start(visits::now_unix(), visits::MAX_HOURS);
+            println!("{:<24} {:>10}  TOP COUNTRIES (last 7 days)", "SITE", "REQUESTS");
+            for s in cfg.sites.iter().filter(|s| t.covered.contains(&s.name)) {
+                let sum = Totals::new(t.rows.iter().filter(|r| r.site == s.name), start, visits::MAX_HOURS);
+                let top: Vec<String> = sum.countries.iter().take(5).map(|(c, n)| format!("{c} {n}")).collect();
+                println!("{:<24} {:>10}  {}", s.name, sum.total, top.join(", "));
+            }
+            if let Some(site) = errors {
+                println!("\nServer errors on {site}, newest first:");
+                let mut list: Vec<_> = t.server_errors.iter().filter(|e| e.site == site).collect();
+                list.sort_by_key(|e| std::cmp::Reverse(e.time));
+                for e in list {
+                    let at = ttp::acme::fmt_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(e.time));
+                    println!("  {at}  {} x{}  {} {}  ({:?})", e.status, e.count, e.method, e.path, e.cause);
+                }
+            }
+            for e in &t.errors {
+                println!("  not fetched: {e}");
+            }
+            if t.needs_permission {
+                bail!("give the API token the permission Zone · Analytics · Read");
+            }
+        }
         CfCmd::Status => {
             let client = Client::from_keychain()?;
             let account = client.account_id(&cfg.cloudflare).await?;
