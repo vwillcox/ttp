@@ -87,6 +87,8 @@ API Tokens*, with:
 - Account › Access: Apps and Policies › Edit
 - Zone › DNS › Edit, for only the zones ttp should manage
 - Zone › Zone › Read, for the same zones
+- Zone › Analytics › Read, for the same zones (optional: traffic counts in
+  the web UI and `ttp cloudflare traffic`)
 
 Recommend an expiry date, and a client IP filter if their public IP is
 stable. Then ask them to run this themselves, in a terminal on the machine
@@ -226,7 +228,8 @@ In the UI the user can:
 - apply the plan (all hosts, chosen hosts, or the tunnel only) and roll
   back;
 - add connectors and download their bundles;
-- follow jobs live and read the audit log.
+- follow jobs live and read the audit log;
+- see each site's traffic by hour and country.
 
 Every change needs a passkey confirmation from the last 5 minutes. You
 can't sign in for the user. Tell them what to click, or use the CLI.

@@ -112,6 +112,7 @@ no post-quantum certificates yet. What ttp protects against is
   | Account | Access: Apps and Policies · Edit |
   | Zone (only the zones ttp manages) | DNS · Edit |
   | Zone (the same zones) | Zone · Read |
+  | Zone (the same zones) | Analytics · Read (optional, for the [Traffic pages](#web-ui)) |
 
   Create it at *My Profile → API Tokens → Create Custom Token*. Give it an
   **expiry date**. If your home IP is stable, add a **client IP address
@@ -332,6 +333,24 @@ for setup: the API token, the first passkey and the service.
   A change from a page that is out of date is refused, because rule numbers
   may have moved: the rules changed in another tab or in the file since it
   was opened.
+- **Traffic.** A panel for every site with its requests over the last 24
+  hours or 7 days, the countries they came from and any server errors. Each
+  site's own page adds requests per hour, the time of day, kinds of answer
+  the server
+  errors (what was requested, and whether the app, ttp or Cloudflare failed)
+  and, for hub sites, the latest requests. There are two sources:
+  - *Cloudflare's analytics*, used for sites published through Cloudflare
+    when the API token has **Analytics · Read**. They cover connector sites
+    and what Cloudflare's edge answers itself. Busy zones are estimated from
+    a sample. They're fetched at most every 5 minutes.
+  - *ttp's own counts*, for every request the hub's proxy answers. They
+    start when you first run a version with this page, and are kept for 90
+    days in `<data dir>/ttp/traffic.sqlite` (0600): counts per site, hour,
+    country and kind of answer, with no addresses. For server errors only,
+    the path is kept too, without its query string (the last 5,000). The latest
+    requests do show addresses, and are kept in memory only.
+
+  Countries are Cloudflare's estimate. Times follow your browser's timezone.
 - **Certificates.** Issue or re-issue a site's certificate, with a live
   log.
 - **Move to tunnel.** This is the canary flow, in one job:
@@ -644,6 +663,7 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' \
 | `ttp sites` | List configured sites |
 | `ttp cert issue <site> [--staging]` | Issue or re-issue a site's certificate now (DNS-01) |
 | `ttp cloudflare status` | Account, zones, tunnels and ttp's Access apps (read-only) |
+| `ttp cloudflare traffic` | Requests per site over the last 7 days, from Cloudflare's analytics (read-only) |
 | `ttp cloudflare plan [--connector <name>]` | What `apply` would change; default connector `hub` (read-only) |
 | `ttp cloudflare apply [--connector <name>] [--host <host>]... [--tunnel-only] [--yes]` | Make the planned changes; DNS replacements and deletions saved for rollback first. `--tunnel-only`: tunnel and ingress only, no DNS or Access |
 | `ttp cloudflare rollback <file> [--yes]` | Put back the DNS records saved in a rollback file |

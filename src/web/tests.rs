@@ -65,6 +65,7 @@ fn state_in(cfg: Config, dir: &Path) -> AppState {
     AppState::new(cfg)
         .with_data_dir(dir)
         .with_fetcher(fixed(no_token))
+        .with_traffic_fetcher(Arc::new(|_| Box::pin(async { CfTraffic::default() })))
         .with_rollback_dir(dir.join("rollback"))
         .with_access_keys(jwt::fetcher())
 }
@@ -82,6 +83,9 @@ struct Fake {
     edit_delay: StdMutex<Duration>,
     /// What the hub knows about its tunnel.
     tunnel: StdMutex<Option<crate::hub::TunnelStatus>>,
+    visits: StdMutex<Vec<crate::visits::Row>>,
+    recent: StdMutex<Vec<crate::hub::AccessEntry>>,
+    errors: StdMutex<Vec<crate::visits::ErrorRow>>,
 }
 
 impl Fake {
@@ -94,6 +98,9 @@ impl Fake {
             events: StdMutex::default(),
             edit_delay: StdMutex::default(),
             tunnel: StdMutex::default(),
+            visits: StdMutex::default(),
+            recent: StdMutex::default(),
+            errors: StdMutex::default(),
         })
     }
 
@@ -184,6 +191,18 @@ impl Backend for Fake {
 
     fn tunnel(&self) -> Option<crate::hub::TunnelStatus> {
         self.tunnel.lock().unwrap().clone()
+    }
+
+    fn visits(&self, since: u64) -> anyhow::Result<Vec<crate::visits::Row>> {
+        Ok(self.visits.lock().unwrap().iter().filter(|r| r.hour >= since).cloned().collect())
+    }
+
+    fn server_errors(&self, site: &str, _since: u64) -> anyhow::Result<Vec<crate::visits::ErrorRow>> {
+        Ok(self.errors.lock().unwrap().iter().filter(|e| e.site == site).cloned().collect())
+    }
+
+    fn recent_requests(&self, site: &str, n: usize) -> Vec<crate::hub::AccessEntry> {
+        self.recent.lock().unwrap().iter().filter(|e| e.site == site).take(n).cloned().collect()
     }
 }
 
@@ -2276,4 +2295,137 @@ async fn the_ui_cant_move_remove_or_roll_back_its_own_host() {
     assert_eq!(body.matches("Restore these records").count(), 1, "only the app host's");
     let (_, _, body) = page(&s, &b, "/").await;
     assert!(!body.contains("/sites/ui/move") && body.contains("/sites/app/move"), "{body}");
+}
+
+// --------------------------------------------------------------- traffic
+
+fn visit(site: &str, hours_ago: u64, country: &str, class: u8, count: u64) -> crate::visits::Row {
+    use crate::visits::{HOUR, now_unix};
+    let hour = (now_unix() / HOUR - hours_ago) * HOUR;
+    crate::visits::Row { site: site.into(), hour, country: country.into(), class, count }
+}
+
+/// "app" and "lan" on the hub, "pi" on a connector.
+fn traffic_cfg() -> Config {
+    let mut c =
+        cfg(vec![site("app", "app.example.com"), site("lan", "lan.example.com"), site("blog", "blog.example.com")]);
+    c.sites[1].exposure = Exposure::Lan;
+    c.connectors = vec![crate::config::Connector { name: "pi".into(), description: None }];
+    c.sites[2].connector = "pi".into();
+    c.validate().unwrap();
+    c
+}
+
+#[tokio::test]
+async fn traffic_prefers_cloudflare_and_falls_back_to_ttps_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(traffic_cfg());
+    *fake.visits.lock().unwrap() =
+        vec![visit("app", 1, "GB", 2, 11), visit("app", 100, "FR", 2, 4000), visit("lan", 0, "LAN", 2, 7)];
+    *fake.recent.lock().unwrap() = vec![crate::hub::AccessEntry {
+        time: SystemTime::now(),
+        site: "app".into(),
+        host: "app.example.com".into(),
+        client_ip: "203.0.113.9".parse().unwrap(),
+        country: "GB".into(),
+        method: "GET".into(),
+        path: "/<b>?token=hunter2".into(),
+        status: 200,
+    }];
+    let cloudflare = CfTraffic {
+        rows: vec![visit("app", 1, "GB", 2, 1500), visit("app", 2, "US", 5, 34), visit("blog", 3, "DE", 2, 321)],
+        covered: ["app".to_owned(), "blog".to_owned()].into(),
+        ..Default::default()
+    };
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let n = fetches.clone();
+    let s = writable(&fake, dir.path()).with_traffic_fetcher(Arc::new(move |_| {
+        n.fetch_add(1, Ordering::SeqCst);
+        let t = cloudflare.clone();
+        Box::pin(async move { t })
+    }));
+    let b = sign_in(&s);
+
+    let (status, _, all) = page(&s, &b, "/traffic").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(all.contains("1,534") && all.contains("321"), "Cloudflare's counts for app and blog");
+    assert!(all.contains("Home network"), "the LAN site's own count");
+    assert!(all.contains("34 server errors") && !all.contains("can't read analytics"));
+    assert!(!all.contains("style=\""), "inline styles would break the CSP");
+
+    let (_, _, app) = page(&s, &b, "/sites/app/traffic").await;
+    assert!(app.contains("1,534") && app.contains("11 reached ttp"));
+    assert!(app.contains("203.0.113.9") && app.contains("/&lt;b&gt;"));
+    assert!(!app.contains("hunter2"), "query strings can carry secrets");
+    assert!(!app.contains("id=\"day-h\""));
+    let (_, _, own) = page(&s, &b, "/sites/app/traffic?range=7d&source=ttp").await;
+    assert!(own.contains("4,011") && own.contains("1,534 at Cloudflare") && own.contains("id=\"day-h\""));
+    let (_, _, blog) = page(&s, &b, "/sites/blog/traffic").await;
+    assert!(blog.contains("321") && !blog.contains("Latest requests"));
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "one fetch serves every page");
+
+    assert_eq!(page(&s, &b, "/sites/nope/traffic").await.0, StatusCode::NOT_FOUND);
+    let (status, ..) = send(router(s.clone()), get("/traffic").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "sign in first");
+}
+
+#[tokio::test]
+async fn traffic_says_which_permission_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(traffic_cfg());
+    *fake.visits.lock().unwrap() = vec![visit("app", 1, "GB", 2, 11)];
+    let s = writable(&fake, dir.path()).with_traffic_fetcher(Arc::new(|_| {
+        Box::pin(async {
+            CfTraffic { errors: vec!["denied for actor 123".into()], needs_permission: true, ..Default::default() }
+        })
+    }));
+    let b = sign_in(&s);
+    let (_, _, all) = page(&s, &b, "/traffic").await;
+    assert!(all.contains("Zone · Analytics · Read") && !all.contains("actor 123"));
+    assert!(all.contains("ttp's log") && all.contains("on connector pi"));
+}
+
+#[tokio::test]
+async fn server_errors_say_what_failed() {
+    use crate::visits::{Cause, ErrorRow, now_unix};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(traffic_cfg());
+    let now = now_unix();
+    let error = |site: &str, ago: u64, path: &str, cause| ErrorRow {
+        site: site.into(),
+        time: now - ago,
+        status: 502,
+        method: "GET".into(),
+        path: path.into(),
+        cause,
+        count: 1,
+    };
+    // ttp's record of the newer request, a second apart from Cloudflare's.
+    *fake.errors.lock().unwrap() = vec![error("app", 11, "/down", Cause::NoAnswer("connection refused".into()))];
+    let t = CfTraffic {
+        rows: vec![visit("app", 0, "GB", 5, 4)],
+        server_errors: vec![
+            error("app", 10, "/down", Cause::Origin),
+            error("app", 20, "/avatar.jpg", Cause::Origin),
+            error("app", 30, "/avatar.jpg", Cause::Origin),
+            error("app", 40, "/edge", Cause::Edge),
+            error("blog", 10, "/not-this-site", Cause::Edge),
+        ],
+        covered: ["app".to_owned(), "blog".to_owned()].into(),
+        ..Default::default()
+    };
+    let s = writable(&fake, dir.path()).with_traffic_fetcher(Arc::new(move |_| {
+        let t = t.clone();
+        Box::pin(async move { t })
+    }));
+    let b = sign_in(&s);
+    let (_, _, all) = page(&s, &b, "/traffic").await;
+    assert!(all.contains("/sites/app/traffic?range=24h#errors"));
+    let (_, _, app) = page(&s, &b, "/sites/app/traffic").await;
+    assert!(app.contains("connection refused"), "ttp's own record explains it");
+    assert!(app.contains("nothing came back through the tunnel") && app.contains("bad gateway"));
+    assert_eq!(app.matches("/avatar.jpg").count(), 1, "the same error is one line");
+    assert!(!app.contains("/not-this-site"));
+    let (_, _, blog) = page(&s, &b, "/sites/blog/traffic?range=24h").await;
+    assert!(blog.contains("/not-this-site"));
 }

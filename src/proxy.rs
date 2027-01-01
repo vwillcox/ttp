@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -37,6 +37,7 @@ use crate::config::{self, Config, Site};
 use crate::redirect::Redirector;
 use crate::tls;
 use crate::traffic::Traffic;
+use crate::visits::{self, Recorder};
 
 pub type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 type UpstreamClient<B = Incoming> = Client<HttpsConnector<HttpConnector>, B>;
@@ -187,6 +188,16 @@ pub struct Proxy {
     trusted: Vec<IpNet>,
     tap: Arc<AccessTap>,
     traffic: Traffic,
+    /// The lasting counts behind the web UI's Traffic pages, once the hub
+    /// has opened them.
+    visits: OnceLock<Arc<Recorder>>,
+}
+
+/// Who a request came from.
+#[derive(Debug, Clone)]
+struct Visitor {
+    ip: IpAddr,
+    country: String,
 }
 
 /// Entries the access tap keeps.
@@ -199,6 +210,8 @@ pub struct AccessEntry {
     pub site: String,
     pub host: String,
     pub client_ip: IpAddr,
+    /// See [`visits::country`].
+    pub country: String,
     pub method: String,
     /// Path and query string.
     pub path: String,
@@ -224,6 +237,12 @@ impl AccessTap {
     /// Up to `n` entries, newest first.
     pub fn recent(&self, n: usize) -> Vec<AccessEntry> {
         self.entries.lock().expect("access tap lock").iter().rev().take(n).cloned().collect()
+    }
+
+    /// Up to `n` entries for one site, newest first.
+    pub fn recent_for(&self, site: &str, n: usize) -> Vec<AccessEntry> {
+        let entries = self.entries.lock().expect("access tap lock");
+        entries.iter().rev().filter(|e| e.site == site).take(n).cloned().collect()
     }
 
     /// The newest entry whose path or host contains `needle`.
@@ -311,6 +330,7 @@ impl Proxy {
             trusted,
             tap: Arc::default(),
             traffic: Traffic::default(),
+            visits: OnceLock::new(),
         })
     }
 
@@ -324,18 +344,34 @@ impl Proxy {
         &self.traffic
     }
 
-    fn tap(&self, route: &Route, host: &str, client_ip: IpAddr, method: &Method, path: &str, status: StatusCode) {
+    /// Count requests in `recorder` too, from now on.
+    pub fn record_visits(&self, recorder: Arc<Recorder>) {
+        let _ = self.visits.set(recorder);
+    }
+
+    fn tap(&self, route: &Route, host: &str, visitor: &Visitor, method: &Method, path: &str, status: StatusCode) {
         let time = SystemTime::now();
         self.traffic.record(&route.site, status.as_u16(), time);
+        if let Some(v) = self.visits.get() {
+            v.record(&route.site, time, &visitor.country, status.as_u16());
+        }
         self.tap.record(AccessEntry {
             time,
             site: route.site.clone(),
             host: host.to_owned(),
-            client_ip,
+            client_ip: visitor.ip,
+            country: visitor.country.clone(),
             method: method.to_string(),
             path: path.to_owned(),
             status: status.as_u16(),
         });
+    }
+
+    /// Keep what a server error was about, for the Traffic pages.
+    fn server_error(&self, route: &Route, method: &Method, path: &str, status: StatusCode, no_answer: Option<String>) {
+        if let Some(v) = self.visits.get() {
+            v.record_error(&route.site, SystemTime::now(), status.as_u16(), method.as_str(), path, no_answer);
+        }
     }
 
     /// A redirect site's answer: the first matching rule's target, the
@@ -345,9 +381,10 @@ impl Proxy {
         route: &Route,
         redirector: &Redirector,
         host: &str,
-        client_ip: IpAddr,
+        visitor: &Visitor,
         req: &Request<B>,
     ) -> Response<Body> {
+        let client_ip = visitor.ip;
         let mut resp = match redirector.target(req.uri().path(), req.uri().query()) {
             Some((status, to)) => match HeaderValue::from_str(&to) {
                 Ok(location) => {
@@ -365,7 +402,7 @@ impl Proxy {
         let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
         let (method, status) = (req.method(), resp.status());
         info!(target: "ttp::access", site = %route.site, %client_ip, %method, %path, status = status.as_u16());
-        self.tap(route, host, client_ip, method, path, status);
+        self.tap(route, host, visitor, method, path, status);
         resp
     }
 
@@ -439,6 +476,8 @@ impl Proxy {
         let peer_ip = peer.ip().to_canonical();
         let trusted = self.trusted.iter().any(|n| n.contains(&peer_ip));
         let client_ip = if trusted { header_ip(req.headers(), "cf-connecting-ip").unwrap_or(peer_ip) } else { peer_ip };
+        let country = req.headers().get("cf-ipcountry").filter(|_| trusted).and_then(|v| v.to_str().ok());
+        let visitor = Visitor { ip: client_ip, country: visits::country(country, client_ip) };
 
         // Cloudflare tells cloudflared which scheme the visitor used. Plain
         // HTTP between the visitor and the edge gets redirected, so the
@@ -447,7 +486,7 @@ impl Proxy {
             let target = format!("https://{host}{}", req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/"));
             if let Ok(location) = HeaderValue::from_str(&target) {
                 let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
-                self.tap(&route, &host, client_ip, req.method(), path, StatusCode::PERMANENT_REDIRECT);
+                self.tap(&route, &host, &visitor, req.method(), path, StatusCode::PERMANENT_REDIRECT);
                 let mut resp = plain(StatusCode::PERMANENT_REDIRECT, "use https");
                 resp.headers_mut().insert(header::LOCATION, location);
                 return Ok(resp);
@@ -456,7 +495,7 @@ impl Proxy {
 
         let upstream = match &route.target {
             Target::Upstream(u) => u,
-            Target::Redirect(r) => return Ok(self.answer_redirect(&route, r, &host, client_ip, &req)),
+            Target::Redirect(r) => return Ok(self.answer_redirect(&route, r, &host, &visitor, &req)),
         };
         let upgrade = upstream.websockets && req.version() == Version::HTTP_11 && is_upgrade(req.headers());
         let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
@@ -499,14 +538,19 @@ impl Proxy {
         let mut resp = match upstream.client.request(Request::from_parts(parts, body)).await {
             Ok(resp) => resp,
             Err(e) => {
-                warn!(site = %route.site, error = %error_chain(&e), "upstream request failed");
+                let why = error_chain(&e);
+                warn!(site = %route.site, error = %why, "upstream request failed");
                 info!(target: "ttp::access", site = %route.site, %client_ip, %method, %path, status = 502u16);
-                self.tap(&route, &host, client_ip, &method, &path, StatusCode::BAD_GATEWAY);
+                self.tap(&route, &host, &visitor, &method, &path, StatusCode::BAD_GATEWAY);
+                self.server_error(&route, &method, &path, StatusCode::BAD_GATEWAY, Some(why));
                 return Ok(plain(StatusCode::BAD_GATEWAY, "upstream unavailable"));
             }
         };
         info!(target: "ttp::access", site = %route.site, %client_ip, %method, %path, status = resp.status().as_u16());
-        self.tap(&route, &host, client_ip, &method, &path, resp.status());
+        self.tap(&route, &host, &visitor, &method, &path, resp.status());
+        if resp.status().is_server_error() {
+            self.server_error(&route, &method, &path, resp.status(), None);
+        }
 
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
             let Some(downstream) = downstream_upgrade else {
@@ -706,6 +750,7 @@ mod tests {
             site: "app".into(),
             host: "app.example.com".into(),
             client_ip: "192.0.2.1".parse().unwrap(),
+            country: "GB".into(),
             method: "GET".into(),
             path: format!("/?n={i}"),
             status: 200,

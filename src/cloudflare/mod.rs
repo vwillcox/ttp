@@ -6,6 +6,7 @@
 //! uses the same TLS policy as the rest of ttp (TLS 1.3, X25519MLKEM768
 //! preferred).
 
+pub mod analytics;
 pub mod apply;
 pub mod plan;
 pub mod token;

@@ -55,6 +55,18 @@ impl Backend for HubBackend {
         Some(self.0.tunnel_status())
     }
 
+    fn visits(&self, since: u64) -> Result<Vec<crate::visits::Row>> {
+        self.0.visits().rows(since)
+    }
+
+    fn server_errors(&self, site: &str, since: u64) -> Result<Vec<crate::visits::ErrorRow>> {
+        self.0.visits().errors(site, since)
+    }
+
+    fn recent_requests(&self, site: &str, n: usize) -> Vec<hub::AccessEntry> {
+        self.0.access_tap().recent_for(site, n)
+    }
+
     async fn update_config(&self, actor: &str, what: &str, edit: ConfigEdit) -> Result<Arc<Config>> {
         self.0.update_config(actor, what, move |c| edit(c)).await
     }

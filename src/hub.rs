@@ -39,6 +39,7 @@ use crate::config::{Config, Exposure, HUB, PqPolicy};
 use crate::dns::Dns01;
 use crate::proxy::{self, Proxy, RouteTable};
 use crate::tunnel::{self, Supervisor};
+use crate::visits::{self, Recorder};
 use crate::{acme, tls};
 
 pub use crate::jobs::{JobCtx, JobEvent, JobId, JobSnapshot, JobState, Jobs};
@@ -82,6 +83,7 @@ pub struct Hub {
     /// finds different bytes on disk (a hand edit) reloads the file first, so
     /// the hand edit isn't overwritten.
     on_disk: Mutex<Option<Vec<u8>>>,
+    visits: Arc<Recorder>,
 }
 
 /// Routes and certificates built from a config, before it's installed.
@@ -107,7 +109,15 @@ fn prepare(cfg: &Config) -> Result<Prepared> {
 }
 
 impl Hub {
-    fn assemble(config_path: PathBuf, cfg: Config, built: proxy::Built, history_dir: PathBuf) -> Arc<Hub> {
+    fn assemble(
+        config_path: PathBuf,
+        cfg: Config,
+        built: proxy::Built,
+        history_dir: PathBuf,
+        visits: Recorder,
+    ) -> Arc<Hub> {
+        let visits = Arc::new(visits);
+        built.proxy.record_visits(visits.clone());
         let name = cfg.cloudflare.tunnel_name(HUB);
         let needed = needs_hub_tunnel(&cfg);
         Arc::new(Hub {
@@ -123,6 +133,7 @@ impl Hub {
             config_path,
             history_dir,
             restart_needed: Mutex::new(None),
+            visits,
         })
     }
 
@@ -132,7 +143,12 @@ impl Hub {
     /// the web UI stays reachable to fix it.
     pub async fn start(config_path: PathBuf, cfg: Config) -> Result<Arc<Hub>> {
         let built = proxy::start(&cfg).await?;
-        let hub = Hub::assemble(config_path, cfg, built, default_history_dir());
+        // Serving matters more than counting: without the file, count in memory.
+        let visits = Recorder::open(&visits::default_path()).or_else(|e| {
+            warn!(error = %format!("{e:#}"), "traffic counts won't survive a restart");
+            Recorder::in_memory()
+        })?;
+        let hub = Hub::assemble(config_path, cfg, built, default_history_dir(), visits);
 
         if let Err(e) = hub.ensure_tunnel().await {
             warn!(error = %format!("{e:#}"), "the hub tunnel isn't running");
@@ -143,6 +159,7 @@ impl Hub {
         });
         tokio::spawn(acme::renewal_loop(hub.cfg.clone(), providers, hub.resolver.clone(), hub.renew_wake.clone()));
 
+        tokio::spawn(save_visits(Arc::downgrade(&hub)));
         tokio::spawn(poll_tunnel(Arc::downgrade(&hub)));
         #[cfg(unix)]
         tokio::spawn(reload_on_sighup(Arc::downgrade(&hub)));
@@ -153,7 +170,7 @@ impl Hub {
     /// Config edits, jobs and the access tap work. For tests and tools.
     pub fn offline(config_path: PathBuf, cfg: Config, history_dir: PathBuf) -> Result<Arc<Hub>> {
         let built = proxy::build(&cfg)?;
-        Ok(Hub::assemble(config_path, cfg, built, history_dir))
+        Ok(Hub::assemble(config_path, cfg, built, history_dir, Recorder::in_memory()?))
     }
 
     pub fn config(&self) -> Arc<Config> {
@@ -175,6 +192,11 @@ impl Hub {
     /// Requests per site since ttp started.
     pub fn traffic(&self) -> &crate::traffic::Traffic {
         self.proxy.traffic()
+    }
+
+    /// Requests per site, hour and country, kept across restarts.
+    pub fn visits(&self) -> &Arc<Recorder> {
+        &self.visits
     }
 
     /// A Cloudflare client with the API token from the keychain of this
@@ -376,8 +398,11 @@ impl Hub {
         Ok(sup.ready(timeout).await?.ready_connections)
     }
 
-    /// Stop cloudflared (on shutdown).
+    /// Save the traffic counts and stop cloudflared (on shutdown).
     pub async fn shutdown(&self) -> Result<()> {
+        if let Err(e) = self.visits.flush() {
+            warn!(error = %format!("{e:#}"), "the last traffic counts weren't saved");
+        }
         if let Some(sup) = self.tunnel.lock().await.take() {
             sup.stop().await?;
         }
@@ -426,6 +451,16 @@ fn write_history(dir: &Path, contents: &[u8]) -> Result<PathBuf> {
         let _ = std::fs::remove_file(old);
     }
     Ok(path)
+}
+
+async fn save_visits(hub: Weak<Hub>) {
+    loop {
+        tokio::time::sleep(visits::FLUSH_EVERY).await;
+        let Some(visits) = hub.upgrade().map(|h| h.visits.clone()) else { return };
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || visits.flush()).await {
+            warn!(error = %format!("{e:#}"), "traffic counts not saved; trying again in a minute");
+        }
+    }
 }
 
 async fn poll_tunnel(hub: Weak<Hub>) {

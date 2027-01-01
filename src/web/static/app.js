@@ -253,4 +253,39 @@
       .then((s) => show(String(s.state), String(s.label), String(s.detail || "")))
       .catch(() => show("none", "unavailable", ""));
   }
+
+  // --- traffic: the browser's timezone, country names and chart tooltips
+  const tz = String(-new Date().getTimezoneOffset());
+  document.cookie = "ttp_tz=" + tz + "; Path=/; SameSite=Strict";
+  const drawn = document.querySelector("[data-tz]");
+  if (drawn && drawn.dataset.tz !== tz && sessionStorage.getItem("ttp-tz") !== tz) {
+    // Drawn for another timezone: once is enough, even if cookies are off.
+    sessionStorage.setItem("ttp-tz", tz);
+    window.location.reload();
+  }
+  if (window.Intl && Intl.DisplayNames) {
+    const names = new Intl.DisplayNames(["en"], { type: "region" });
+    document.querySelectorAll("[data-country]").forEach((el) => {
+      try {
+        el.textContent = names.of(el.dataset.country);
+      } catch (_) {
+        // Not a region code: leave it as it is.
+      }
+    });
+  }
+  document.querySelectorAll("svg.chart").forEach((svg) => {
+    const tip = document.createElement("div");
+    tip.className = "tip";
+    tip.hidden = true;
+    document.body.append(tip);
+    svg.addEventListener("pointermove", (ev) => {
+      const col = ev.target.closest("[data-tip]");
+      tip.hidden = !col;
+      if (!col) return;
+      tip.textContent = col.dataset.tip;
+      tip.style.left = Math.max(4, Math.min(ev.clientX + 12, window.innerWidth - tip.offsetWidth - 8)) + "px";
+      tip.style.top = Math.max(4, ev.clientY - 38) + "px";
+    });
+    svg.addEventListener("pointerleave", () => (tip.hidden = true));
+  });
 })();

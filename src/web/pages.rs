@@ -17,6 +17,7 @@ use crate::config::{CertSource, Config, Exposure, HUB, PqPolicy, Redirect, Redir
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
     Sites,
+    Traffic,
     Cloudflare,
     Rollback,
     Jobs,
@@ -55,17 +56,17 @@ impl Chrome {
 
 // Icons: fixed markup, stroke follows the text colour.
 const I_LOGO: &str = r#"<svg class="logo" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true" focusable="false"><path d="M4 28V15a12 12 0 0 1 24 0v13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M10.5 28V16a5.5 5.5 0 0 1 11 0v12" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity=".55"/><circle cx="16" cy="24" r="2.2" fill="currentColor"/></svg>"#;
-const I_CLOUD: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M7 18h10.5a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.6 9.1 4.5 4.5 0 0 0 7 18z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>"#;
-const I_SERVER: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><rect x="4" y="4" width="16" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="4" y="13" width="16" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 7.5h.01M8 16.5h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>"#;
+pub(super) const I_CLOUD: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M7 18h10.5a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.6 9.1 4.5 4.5 0 0 0 7 18z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>"#;
+pub(super) const I_SERVER: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><rect x="4" y="4" width="16" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="4" y="13" width="16" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 7.5h.01M8 16.5h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>"#;
 const I_HOME: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M4 11.5 12 5l8 6.5V20H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M10 20v-5h4v5" fill="none" stroke="currentColor" stroke-width="2"/></svg>"#;
 const I_CHECK: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-const I_ALERT: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M12 4 2.8 19.5h18.4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 10v4.5M12 17.3h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>"#;
+pub(super) const I_ALERT: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M12 4 2.8 19.5h18.4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 10v4.5M12 17.3h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>"#;
 const I_CROSS: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m9 9 6 6m0-6-6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>"#;
-const I_DASH: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3 3"/></svg>"#;
+pub(super) const I_DASH: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3 3"/></svg>"#;
 const I_LOCK: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><rect x="5" y="10.5" width="14" height="9.5" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>"#;
 const I_ATOM: &str = r#"<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><ellipse cx="12" cy="12" rx="9.5" ry="3.8" fill="none" stroke="currentColor" stroke-width="1.8"/><ellipse cx="12" cy="12" rx="9.5" ry="3.8" transform="rotate(60 12 12)" fill="none" stroke="currentColor" stroke-width="1.8"/><ellipse cx="12" cy="12" rx="9.5" ry="3.8" transform="rotate(120 12 12)" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/></svg>"#;
 
-fn icon(svg: &'static str) -> Html {
+pub(super) fn icon(svg: &'static str) -> Html {
     // XSS-SAFETY: only the fixed icon constants above are passed in.
     Html::from_already_escaped_const(svg)
 }
@@ -115,6 +116,7 @@ pub fn layout(c: &Chrome, title: &str, nav: Nav, body: Html) -> Html {
                             nav aria-label="Main" {
                                 ul.nav {
                                     (item(Nav::Sites, "/", "Sites"))
+                                    (item(Nav::Traffic, "/traffic", "Traffic"))
                                     (item(Nav::Cloudflare, "/cloudflare", "Cloudflare"))
                                     (item(Nav::Rollback, "/rollback", "Rollback"))
                                     @if c.writable {
@@ -149,7 +151,7 @@ pub fn layout(c: &Chrome, title: &str, nav: Nav, body: Html) -> Html {
     }
 }
 
-fn badge(state: &str, svg: &'static str, text: &str) -> Html {
+pub(super) fn badge(state: &str, svg: &'static str, text: &str) -> Html {
     html! { span class=(format!("badge {state}")) { (icon(svg)) span { (text) } } }
 }
 
@@ -303,6 +305,7 @@ fn site_card(c: &Chrome, site: &Site, cert: &CertState, is_ui: bool) -> Html {
                     ul { @for n in &site.notes { li { (n) } } }
                 }
             }
+            @if site.enabled { p.small.card-link { a href=(format!("/sites/{}/traffic", urlencode(&site.name))) { "Traffic" } } }
             @if c.can_write() { (site_actions(c, site, is_ui)) }
         }
     }

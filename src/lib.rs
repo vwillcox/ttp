@@ -17,4 +17,5 @@ pub mod tls;
 pub mod traffic;
 pub mod tunnel;
 pub mod verify;
+pub mod visits;
 pub mod web;
